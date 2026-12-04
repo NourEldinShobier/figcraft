@@ -367,16 +367,36 @@ struct Item {
     /// inside stroke): fill children share the free space by their content area, border-box
     /// fashion, so these come on top of each one's share.
     inset_main: f64,
-    /// A layer with its aspect ratio locked: the main size per unit of cross size, and the cross
-    /// size per unit of main size. Each is `None` when the layer is unlocked or hugs the axis that
-    /// would be derived (an auto layout frame's content decides that size).
-    main_per_cross: Option<f64>,
-    cross_per_main: Option<f64>,
     /// Baseline alignment: distance from the item's top to its first text baseline, or to its
     /// bottom edge when it has no text (an icon next to a text sits on the line with its bottom).
     baseline: Option<f64>,
     /// Baseline alignment: offset from the line's top (computed per line).
     base_off: f64,
+    /// A layer with its aspect ratio locked that fills one axis and is fixed on the other: its
+    /// cross size over its main size, so the fixed side follows the filled one. `None` otherwise,
+    /// and in a wrapping flow (where a changed cross size would move the next lines).
+    locked_cross_per_main: Option<f64>,
+}
+
+impl Item {
+    /// The cross size for a child filling the main axis at `main`: at the locked ratio when it
+    /// has one, else `cross`. A main size of zero leaves `cross` alone rather than shrink the
+    /// layer to nothing.
+    fn cross_for_main(&self, main: f64, cross: f64) -> f64 {
+        match self.locked_cross_per_main {
+            Some(r) if self.fill_main && !self.fill_cross && main > 0.0 => clamp_size(main * r, self.min_cross, self.max_cross),
+            _ => cross,
+        }
+    }
+
+    /// The main size for a child filling the cross axis at `cross`: at the locked ratio when it
+    /// has one, else `main`. A cross size of zero leaves `main` alone.
+    fn main_for_cross(&self, cross: f64, main: f64) -> f64 {
+        match self.locked_cross_per_main {
+            Some(r) if self.fill_cross && !self.fill_main && cross > 0.0 => clamp_size(cross / r, self.min_main, self.max_main),
+            _ => main,
+        }
+    }
 }
 
 /// Split flow items into lines, preserving a single empty line when wrapping is off.
@@ -462,12 +482,15 @@ fn locked_ratio(n: &figcraft_doc::Node) -> Option<f64> {
     if !n.constrain_proportions || matches!(n.kind, NodeKind::Text(_)) || c[1].abs() > 1e-9 || c[2].abs() > 1e-9 {
         return None;
     }
-    let r = n.aspect_ratio.unwrap_or(n.width / n.height);
+    // The stored ratio is single precision: while it is the current ratio to that precision, the
+    // current one (double) holds, so a locked layer filling an axis does not drift by rounding.
+    let current = n.width / n.height;
+    let r = n.stored_aspect_ratio().map(f64::from).filter(|r| (r - current).abs() > current.abs() * 1e-6).unwrap_or(current);
     (r.is_finite() && r > 1e-9).then_some(r)
 }
 
 /// Collect the size and sizing constraints of the children in flow order.
-fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool, cross_fill_off: bool) -> Vec<Item> {
+fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool, cross_fill_off: bool, wraps: bool) -> Vec<Item> {
     let mut items = Vec::with_capacity(kids.len());
     for child in kids {
         let Some(node) = doc.node(*child) else { continue };
@@ -480,12 +503,25 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
             let (pt, pr, pb, pl) = insets(node, al);
             if horizontal { pl + pr } else { pt + pb }
         });
-        let hugs = |s: Sizing| s == Sizing::Hug && node.layout.is_some();
-        let (main_per_cross, cross_per_main) = locked_ratio(node).map_or((None, None), |r| {
-            // `r` is width / height: main / cross when the flow is horizontal, cross / main otherwise.
-            let (m_per_c, c_per_m) = if horizontal { (r, 1.0 / r) } else { (1.0 / r, r) };
-            ((!hugs(sm)).then_some(m_per_c), (!hugs(sc)).then_some(c_per_m))
-        });
+        let (main, cross) = if horizontal { (w, h) } else { (h, w) };
+        let (fill_main, fill_cross) = (sm == Sizing::Fill && !hug_main, sc == Sizing::Fill && !cross_fill_off);
+        // A hug axis on a layer with no layout of its own has nothing to hug: it follows the ratio like a fixed one.
+        let derived = |s: Sizing| s == Sizing::Fixed || (s == Sizing::Hug && node.layout.is_none());
+        let one_axis_fills_the_other_is_fixed = (fill_main && derived(sc)) || (fill_cross && derived(sm));
+        // Layout gives a child its bounding box but sets its own width and height: the ratio holds
+        // only when the two agree, which a rotation (other than a half turn) breaks.
+        let [_, skew_y, skew_x, _, _, _] = node.transform.as_coeffs();
+        let unrotated = skew_y.abs() < 1e-9 && skew_x.abs() < 1e-9;
+        let locked_cross_per_main = (node.constrain_proportions
+            && one_axis_fills_the_other_is_fixed
+            && unrotated
+            && !wraps
+            && !matches!(node.kind, NodeKind::Text(_))
+            && main > 0.0
+            && cross > 0.0)
+            // The ratio the lock captured (`aspect_ratio`, width / height), else the current one.
+            .then(|| locked_ratio(node).map_or(cross / main, |r| if horizontal { 1.0 / r } else { r }))
+            .filter(|r| r.is_finite());
         items.push(Item {
             id: *child,
             main: if horizontal { w } else { h },
@@ -501,10 +537,9 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
             min_cross,
             max_cross,
             inset_main,
-            main_per_cross,
-            cross_per_main,
             baseline: None,
             base_off: 0.0,
+            locked_cross_per_main,
         });
     }
     items
@@ -533,7 +568,8 @@ fn stretch_fill_across_hug_line(
     let mut main_changed = false;
     for it in items.iter_mut().filter(|it| it.fill_cross) {
         let cross = clamp_size(line_cross, it.min_cross, it.max_cross);
-        let (w, h) = if horizontal { (it.main, cross) } else { (cross, it.main) };
+        let main = it.main_for_cross(cross, it.main);
+        let (w, h) = if horizontal { (main, cross) } else { (cross, main) };
         resize_child(doc, it.id, w, h, m);
         let (w, h) = outer_size(doc, it.id);
         let (main, cross) = if horizontal { (w, h) } else { (h, w) };
@@ -546,6 +582,7 @@ fn stretch_fill_across_hug_line(
 /// Resize a child that fills the main axis to its distributed main size and the given cross size,
 /// and take the size it ends up with across (wrapped text, a hugging frame).
 fn resize_fill_main_item(doc: &mut Document, it: &mut Item, cross: f64, horizontal: bool, m: &dyn Measure) {
+    let cross = it.cross_for_main(it.main, cross);
     let (w, h) = if horizontal { (it.main, cross) } else { (cross, it.main) };
     resize_child(doc, it.id, w, h, m);
     let (w, h) = outer_size(doc, it.id);
@@ -676,7 +713,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let gap = finite_or_zero(al.gap);
     let auto_gap = al.main_align.is_auto_gap();
     let wraps = al.wrap && !hug_main;
-    let mut items = flow_items(doc, &kids, horizontal, hug_main, hug_cross && wraps);
+    let mut items = flow_items(doc, &kids, horizontal, hug_main, hug_cross && wraps, wraps);
 
     // Fill across a single line of a frame that doesn't hug that axis: the size is the frame's
     // inner cross size, known up front. Resize those children first, so text that wraps (or a
@@ -685,8 +722,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     if !wraps && !hug_cross {
         for it in items.iter_mut().filter(|it| it.fill_cross && !it.fill_main) {
             let cross = clamp_size(inner_cross_fixed, it.min_cross, it.max_cross);
-            // A locked aspect ratio derives the main size from the filled cross size.
-            let main = it.main_per_cross.map_or(it.main, |k| clamp_size(cross * k, it.min_main, it.max_main));
+            let main = it.main_for_cross(cross, it.main);
             let (w, h) = if horizontal { (main, cross) } else { (cross, main) };
             resize_child(doc, it.id, w, h, m);
             let (w, h) = outer_size(doc, it.id);
@@ -702,14 +738,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     // Fill children take their main size now, so their cross size (wrapped text, a hugging frame)
     // is final before the lines and the frame are sized.
     for it in items.iter_mut().filter(|it| it.fill_main) {
-        let cross = if it.fill_cross && !wraps && !hug_cross {
-            clamp_size(inner_cross_fixed, it.min_cross, it.max_cross)
-        } else if it.fill_cross {
-            it.cross
-        } else {
-            // A locked aspect ratio derives the cross size from the filled main size.
-            it.cross_per_main.map_or(it.cross, |k| clamp_size(it.main * k, it.min_cross, it.max_cross))
-        };
+        let cross = if it.fill_cross && !wraps && !hug_cross { clamp_size(inner_cross_fixed, it.min_cross, it.max_cross) } else { it.cross };
         resize_fill_main_item(doc, it, cross, horizontal, m);
     }
     if baseline {

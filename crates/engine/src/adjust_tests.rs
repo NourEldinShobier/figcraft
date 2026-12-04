@@ -64,7 +64,7 @@ fn layers_a_property_does_not_apply_to_are_listed_with_why() {
     let mut s = Session::new();
     let page = s.page().unwrap();
     let frame = add(&mut s, page, NodeKind::Frame, "Frame", [0.0, 0.0, 200.0, 200.0]);
-    let text = add(&mut s, page, NodeKind::Text(Box::new(TextData::new("Hi"))), "Text", [0.0, 0.0, 50.0, 20.0]);
+    let text = add(&mut s, page, NodeKind::Text(TextData::new("Hi").into()), "Text", [0.0, 0.0, 50.0, 20.0]);
     let rect = add(&mut s, page, NodeKind::Rectangle, "Rect", [0.0, 0.0, 10.0, 10.0]);
     ex(&mut s, "node.set", json!({"ids": [text], "props": {"fontSize": 20}}));
     let r = ex(&mut s, "node.adjust", json!({"ids": [text, rect, frame], "fontSize": 4, "gap": 2}));

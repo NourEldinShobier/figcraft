@@ -133,10 +133,10 @@ fn flat_layout(s: &mut Session, frame: NodeId, direction: Option<&str>) -> Resul
         al.mode = mode_from(d);
     }
     let mut kids = doc.get(frame)?.children.clone();
-    sort_layout_children(doc, &mut kids, al.mode == LayoutMode::Vertical);
+    sort_layout_children(doc, &mut kids, al.mode);
     let n = doc.get_mut(frame)?;
     n.children = kids;
-    n.layout = Some(Box::new(al));
+    n.layout = Some(al);
     Ok(())
 }
 
@@ -206,10 +206,10 @@ fn split(s: &mut Session, frame: NodeId, depth: usize, direction: Option<&str>, 
     }
     let doc = s.doc_mut()?;
     let mut kids = doc.get(frame)?.children.clone();
-    sort_layout_children(doc, &mut kids, vertical);
+    sort_layout_children(doc, &mut kids, if vertical { LayoutMode::Vertical } else { LayoutMode::Horizontal });
     let n = doc.get_mut(frame)?;
     n.children = kids;
-    n.layout = Some(Box::new(al));
+    n.layout = Some(al);
     for fid in made {
         if split(s, fid, depth + 1, None, warnings)? {
             // A band frame that got auto layout is as big as what is in it (one that did not stays Fixed).

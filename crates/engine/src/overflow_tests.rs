@@ -158,8 +158,8 @@ fn fixed_size_text_taller_than_its_box_is_text_overflow_and_auto_height_text_is_
     let mut s = Session::new();
     let page = s.page().unwrap();
     let long = "The quick brown fox jumps over the lazy dog and keeps running across the field";
-    let fixed = add(&mut s, page, NodeKind::Text(Box::new(TextData::new(long))), "Fixed", (0.0, 0.0, 60.0, 10.0));
-    let auto = add(&mut s, page, NodeKind::Text(Box::new(TextData::new(long))), "Auto", (0.0, 100.0, 60.0, 10.0));
+    let fixed = add(&mut s, page, NodeKind::Text(TextData::new(long).into()), "Fixed", (0.0, 0.0, 60.0, 10.0));
+    let auto = add(&mut s, page, NodeKind::Text(TextData::new(long).into()), "Auto", (0.0, 100.0, 60.0, 10.0));
     for (id, mode) in [(fixed, TextAutoResize::None), (auto, TextAutoResize::Height)] {
         if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(id).unwrap().kind {
             t.auto_resize = mode;

@@ -532,8 +532,6 @@ impl Variables {
     }
 }
 
-crate::cold_default!(StyleRefs);
-
 /// Linear per-channel interpolation (`t` clamped and NaN-guarded: a command validates, a crafted
 /// file must still resolve to a sane colour).
 /// Values as an export that leaves out what resolves to nothing writes them ([`Variables::flattener`]).

@@ -15,6 +15,7 @@ use crate::library::{
     Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
     is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
 };
+use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_server_link, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
 use crate::params::{boolean, get, id_of, num, req_string, string};
@@ -53,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.add",
             "Add library",
-            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough)}",
+            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document)}",
             true,
             add
         ),
@@ -67,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -98,6 +99,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? [library ids; all when omitted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
+        ),
+        spec!(
+            "library.relink",
+            "Link instances to library",
+            "{library? (an enabled library: id, name or path; all enabled ones when omitted)}  makes each frame an import left for an instance of a library component (it keeps that component's key) an instance of the library's component with that key, copied in (overrides found by comparing values) → {linked, unlinked (frames still waiting: no enabled library has their component), skipped: [{id, name, error}] (enabled libraries that couldn't be read)}",
+            true,
+            relink_cmd
         ),
         spec!(
             "library.place",
@@ -224,7 +232,7 @@ fn component_arg(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryLink, 
 
 /// The `library` and a published variable named by `param` (id, else name): (library, the
 /// variable's id in the library).
-fn variable_arg(s: &mut Session, cmd: &str, p: &Value, param: &str) -> Result<(Arc<PublishedLibrary>, VariableId)> {
+pub(crate) fn variable_arg(s: &mut Session, cmd: &str, p: &Value, param: &str) -> Result<(Arc<PublishedLibrary>, VariableId)> {
     let (link, lib) = library(s, cmd, p)?;
     let key = req_string(cmd, p, param)?;
     let id = published_variables(&lib).find(|v| v.id == key).or_else(|| published_variables(&lib).find(|v| v.name == key)).map(|v| v.id.clone());
@@ -233,7 +241,7 @@ fn variable_arg(s: &mut Session, cmd: &str, p: &Value, param: &str) -> Result<(A
 }
 
 /// Copy library variable `key` in (with what it aliases); its local id.
-fn import_variable(s: &mut Session, lib: &PublishedLibrary, key: &str) -> Result<VariableId> {
+pub(crate) fn import_variable(s: &mut Session, lib: &PublishedLibrary, key: &str) -> Result<VariableId> {
     let map = import_variables(s.doc_mut()?, lib, &BTreeSet::from([key.to_string()]), &BTreeSet::new(), false);
     map.variables.get(key).cloned().ok_or_else(|| EngineError::Other("the variable didn't import".into()))
 }
@@ -599,7 +607,9 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`from` and `to` are the same library"));
     }
     let r = crate::library_swap::swap_library(s.doc_mut()?, &from, &lib)?;
-    Ok(json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "removed": r.removed}))
+    Ok(
+        json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "dropped": r.dropped, "removed": r.removed}),
+    )
 }
 
 fn assets_json(lib: &PublishedLibrary) -> Value {
@@ -810,6 +820,38 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         "variables": done.variables.len(),
         "skipped": skipped,
     }))
+}
+
+fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.relink";
+    let named = string(p, "library");
+    let links: Vec<LibraryLink> = match &named {
+        Some(k) => vec![find_link(s.doc()?, k).cloned().ok_or_else(|| bad(cmd, format!("no enabled library `{k}` (library.add enables one)")))?],
+        None if s.doc()?.libraries.enabled.is_empty() => {
+            return Err(EngineError::Disabled(cmd.into(), "no library is enabled: add the library file first (library.add)".into()));
+        }
+        None => s.doc()?.libraries.enabled.clone(),
+    };
+    let (mut linked, mut skipped) = (0, Vec::new());
+    for l in links {
+        if unlinked(s.doc()?) == 0 {
+            break;
+        }
+        let lib = match library(s, cmd, &json!({"library": l.id})) {
+            Ok((_, lib)) => lib,
+            Err(e) if named.is_none() => {
+                skipped.push(json!({"id": l.id, "name": l.name, "error": e.to_string()}));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        // Untouched unless something links, so a run that links nothing is no undo step.
+        let found = matches(s.doc()?, &lib);
+        if !found.is_empty() {
+            linked += relink(s.doc_mut()?, &lib, found)?;
+        }
+    }
+    Ok(json!({"linked": linked, "unlinked": unlinked(s.doc()?), "skipped": skipped}))
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {

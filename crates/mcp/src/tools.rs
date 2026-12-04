@@ -19,8 +19,10 @@ impl ToolResult {
     pub fn text(t: impl Into<String>) -> Self {
         Self { content: vec![json!({"type": "text", "text": t.into()})], is_error: false }
     }
+    /// Compact JSON: indentation is whitespace the agent pays for in tokens on every result, and
+    /// a layer tree's indentation can be more than half of its text.
     pub fn json(v: &Value) -> Self {
-        Self::text(serde_json::to_string_pretty(v).unwrap_or_default())
+        Self::text(serde_json::to_string(v).unwrap_or_default())
     }
     pub fn error(t: impl Into<String>) -> Self {
         Self { content: vec![json!({"type": "text", "text": t.into()})], is_error: true }
@@ -182,6 +184,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "inspect_document",
     "get_node",
     "design_context",
+    "export_assets",
+    "compare_design",
+    "component_mappings",
+    "sync_mappings",
     "select",
     "get_selection",
     "find_nodes",
@@ -189,7 +195,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "contact_sheet",
     "export",
     "export_many",
-    "export_assets",
+    "export_by_settings",
     "export_source",
     "screenshot",
     "open_file",
@@ -242,6 +248,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "run_script",
     "generate_diagram",
     "import_html",
+    "agent_folders",
 ];
 
 /// The tools that take `documents`: one call per file (`"all"` or a list of ids), at most
@@ -298,6 +305,7 @@ const UNTARGETED: &[&str] = &[
     "pointer",
     "key",
     "type_text",
+    "agent_folders",
 ];
 
 /// The tools that take `document`: they act on the file it names instead of the one in front.
@@ -309,12 +317,16 @@ const DOCUMENT_TOOLS: &[&str] = &[
     "inspect_document",
     "get_node",
     "design_context",
+    "export_assets",
+    "compare_design",
+    "component_mappings",
+    "sync_mappings",
     "select",
     "find_nodes",
     "get_nodes",
     "contact_sheet",
     "export",
-    "export_assets",
+    "export_by_settings",
     "screenshot",
     "fix_contrast",
     "save_file",
@@ -354,7 +366,7 @@ const DOCUMENT_TOOLS: &[&str] = &[
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = tools();
     let document = id_schema(
-        "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the target document (open_file, use_document), else the file in front. The tab in front stays in front; with an attached app, a screenshot of the window needs the file in front",
+        "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the target document (open_file, use_document), else the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front",
     );
     let documents = json!({
         "description": "Run this call once in each of these files and return {documents: [{document, name, ok, result | error}], totalMatched?} (find_nodes also `total`): \"all\" (every open file) or a list of document ids (from doc.list), at most 100. A file where the call fails does not stop the others; for set_properties a file where `where` matches nothing reports matched 0. With `where` this changes or finds the same element in every screen file at once. Not together with `document`",
@@ -402,10 +414,11 @@ fn tools() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "List FigCraft commands: id, label, menu path, shortcut, whether it is undoable, and a parameter description. Every menu item, panel action and shortcut is a command; run one with run_command (or several as one undo step with batch). Most commands act on `ids` when given, else on the selection. Use `filter` to narrow (e.g. \"align\", \"layout\", \"variable\", \"style\", \"component\", \"proto\").",
+            "List FigCraft commands: id, label, menu path, shortcut, whether it is undoable, and a parameter description. Every menu item, panel action and shortcut is a command; run one with run_command (or several as one undo step with batch). Most commands act on `ids` when given, else on the selection. Use `filter` to narrow (e.g. \"align\", \"layout\", \"variable\", \"style\", \"component\", \"proto\"). `brief: true` leaves the parameter docs out (a fraction of the size) and matches `filter` against the id, label and menu path only; read one command's parameters from the figcraft://command/{id} resource or by filtering on its id.",
             obj(
                 json!({
-                    "filter": string("Case-insensitive substring matched against id, label, menu path and parameter docs"),
+                    "filter": string("Case-insensitive substring matched against id, label, menu path and (unless brief) parameter docs"),
+                    "brief": {"type": "boolean", "description": "One line per command without parameter docs"},
                     "limit": int("Most commands to list (default 400, up to 2000)"),
                     "offset": int("Skip this many matching commands, to read the next page")
                 }),
@@ -451,7 +464,7 @@ fn tools() -> Vec<Value> {
         tool(
             "create_node",
             "Create layer",
-            "Create a layer (engine `node.create`) and return its id and inspected properties. Coordinates are page units, y down; x/y are relative to the parent frame (the page when there is none, so then they are page coordinates; groups don't count). Inside an auto-layout frame the position is decided by the layout. The new layer becomes the selection.",
+            "Create a layer (engine `node.create`) and return its id and inspected properties. Coordinates are page units, y down; x/y are relative to the parent frame (the page when there is none, so then they are page coordinates; groups don't count). Inside an auto-layout frame the position is decided by the layout. The new layer becomes the selection. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink the returned layer as they do for get_node; the layer is created either way.",
             obj(
                 json!({
                     "type": {"type": "string", "enum": ["frame", "rectangle", "ellipse", "polygon", "star", "line", "arrow", "text", "vector", "section", "component", "slice"], "description": "Layer type"},
@@ -472,6 +485,9 @@ fn tools() -> Vec<Value> {
                     "dryRun": boolean("Create nothing; return {dryRun, wouldChange, created, deleted, count, result}"),
                     "keepSelection": boolean("Leave the user's selection and view as they are (the new layer is not selected)"),
                     "props": {"type": "object", "description": "Any set_properties keys applied at creation (they may also be given beside `type`, like fill or layout), e.g. {\"fill\":\"#3366FF\",\"cornerRadius\":12,\"fontSize\":24,\"layout\":\"vertical\",\"gap\":8,\"padding\":16}"},
+                    "children": {"type": "array", "items": {"type": "object"}, "description": "Layers to make inside this one in the same call and undo step: each takes these same keys except parent (and select), including its own children. The result's `children` mirrors the tree ([{id, children?}, ...]), so a batch step can name any of them with a field path such as children/1/id. A refused child is named by its place (children[1].children[0]: ...) and nothing is made"},
+                    "fields": fields_schema(),
+                    "outline": outline_schema(),
                 }),
                 &["type"],
             )
@@ -481,7 +497,7 @@ fn tools() -> Vec<Value> {
         tool(
             "set_properties",
             "Set properties",
-            "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers. Instead of `ids`, `where` (the node.find filters) picks the layers: they are found first, then changed together as one undo step, and the result carries `matched` and `ids`; no match is an error and nothing changes. `list` names a saved list of layers (list.save) instead; `dryRun` returns what would change without changing anything; `keepSelection` leaves the user's selection and view alone.",
+            "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font, and `warnings` says so and where to get it. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node. Instead of `ids`, `where` (the node.find filters) picks the layers: they are found first, then changed together as one undo step, and the result carries `matched` and `ids`; no match is an error and nothing changes. `list` names a saved list of layers (list.save) instead; `dryRun` returns what would change without changing anything; `keepSelection` leaves the user's selection and view alone.",
             obj(
                 json!({
                     "ids": ids_schema("Layer ids (default: the selection)"),
@@ -491,6 +507,8 @@ fn tools() -> Vec<Value> {
                     "quiet": boolean("Return only {ok, ids, warnings?} instead of every updated layer (default true for more than one layer)"),
                     "dryRun": boolean("Change nothing; return {dryRun, wouldChange, created, deleted, count, result}"),
                     "keepSelection": boolean("Leave the user's selection and view as they are"),
+                    "fields": fields_schema(),
+                    "outline": outline_schema(),
                 }),
                 &["props"],
             ),
@@ -549,6 +567,62 @@ fn tools() -> Vec<Value> {
                 &[],
             ),
             true,
+        ),
+        tool(
+            "export_assets",
+            "Export assets",
+            "Write the selection's images and vectors into `dir` (relative to where this server runs) as files named by their content, and say where they went. Images are the file's original bytes, never re-encoded; each result says if it is `original`, `vector` or `rendered`, and lists `adjustments` a layer applies that aren't in the file. Exporting again writes nothing new. `dryRun` lists them without writing.",
+            obj(
+                json!({
+                    "ids": ids_schema("Layers (default the selection, else the page)"),
+                    "dir": string("Folder to write to, absolute or relative to where this server runs (required unless dryRun)"),
+                    "dryRun": boolean("List the files without writing them")
+                }),
+                &[],
+            ),
+            false,
+        ),
+        tool(
+            "compare_design",
+            "Compare with the design",
+            "Compare a capture you made of the built page with a frame, on this computer. Size the browser to the `viewport` it returns (the frame's size in CSS pixels), capture the page to a file, and call this again. It names the layers that differ, largest first and each on the deepest layer it belongs to, as a position, colour or content difference with the expected and actual colours and any offset. A layer is listed once at least 2% of its own pixels differ, so an empty list doesn't mean every pixel matches. Fix those; don't aim for a pixel score, because fonts and antialiasing always differ a little between renderers.",
+            obj(
+                json!({
+                    "id": id_schema("The frame, component or instance (default the first selected layer; any other kind of layer is refused)"),
+                    "image": string("The capture: a PNG, JPEG or WebP file, absolute or relative to where this server runs"),
+                    "density": num("Device pixels per CSS pixel (default from the widths)"),
+                    "tolerance": num("How different a pixel must be to count, out of 255 (default 24)")
+                }),
+                &["image"],
+            ),
+            true,
+        ),
+        tool(
+            "component_mappings",
+            "Component mappings",
+            "Which code component each design component is: its import, code name, source file, a ready snippet, its properties and variants, and which design values need translating. Check this before writing a component: reuse a mapped one, never recreate it. `unmapped` lists those with no code component yet.",
+            obj(
+                json!({
+                    "ids": ids_schema("Layers: the components they are, use or hold (default every component in the file)"),
+                    "unmapped": boolean("Only components without a mapping"),
+                    "root": string("The code repository, to check each link's source file is there (default where this server runs)")
+                }),
+                &[],
+            ),
+            true,
+        ),
+        tool(
+            "sync_mappings",
+            "Sync mappings with a repository",
+            "Apply a code repository's figcraft.connect.json to the open design (`import`, one undo step), or write the design's mappings to it (`export`, keeping its other keys and the links of components this design doesn't have). Run `import` first when component_mappings shows less than the repository should have.",
+            obj(
+                json!({
+                    "direction": {"type": "string", "enum": ["import", "export"], "description": "import: file to design. export: design to file"},
+                    "path": string("The file (default figcraft.connect.json where this server runs)")
+                }),
+                &["direction"],
+            ),
+            false,
         ),
         tool(
             "select",
@@ -643,7 +717,7 @@ fn tools() -> Vec<Value> {
                 }),
                 &[],
             ),
-            true,
+            false,
         ),
         tool(
             "export_many",
@@ -669,8 +743,8 @@ fn tools() -> Vec<Value> {
             false,
         ),
         tool(
-            "export_assets",
-            "Export assets",
+            "export_by_settings",
+            "Export by saved settings",
             "Write every layer that has saved export settings (set with `run_command export.add`) under `root` (default the page) to `dir` in one call (engine `export.assets`), each once per setting, named like the setting says (`<layer><suffix>.<format>`; `/` in a layer name makes folders), plus a `manifest.json` listing what was written. An existing file of the same name is an error (nothing is written) unless `overwrite: true`. At most 200 files. `dir` must be inside the allowed write root. Returns `{dir, written, files: [{name, id, format, scale, bytes, path}], manifest}`.",
             obj(
                 json!({
@@ -711,7 +785,7 @@ fn tools() -> Vec<Value> {
         tool(
             "open_file",
             "Open file",
-            "Open a .figcraft or .json document (FigCraft or REST API file JSON), a .fig or .sketch file (best effort, with `warnings` for what wasn't imported; .sketch from Sketch 48 or newer), an .svg (becomes vectors) or an image (becomes an image layer). Headless, the file becomes the active document. With an attached app it opens in a background tab and the user's tab and view stay as they are: the file becomes the target document (later calls act on it; use_document or `document` name another); `focus: true` also switches the user's window to it. Returns the new document's summary and its `document` id.",
+            "Open a .figcraft or .json document (FigCraft or REST API file JSON), a .fig, .sketch or .xd file (best effort, with `warnings` for what wasn't imported; .sketch from Sketch 48 or newer, .xd from Adobe XD), an .svg (becomes vectors) or an image (becomes an image layer). Headless, the file becomes the active document. With an attached app it opens in a background tab and the user's tab and view stay as they are: the file becomes the target document (later calls act on it; use_document or `document` name another); `focus: true` also switches the user's window to it. Returns the new document's summary and its `document` id.",
             obj(
                 json!({
                     "path": string("File path"),
@@ -1327,6 +1401,7 @@ fn tools() -> Vec<Value> {
             ),
             false,
         ),
+        tool(craft_control::agents::FOLDERS_TOOL, "Agent folders", craft_control::agents::FOLDERS_TOOL_DESCRIPTION, empty(), true),
     ]
 }
 
@@ -1471,6 +1546,58 @@ fn design_context(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
     }
 }
 
+/// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
+fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    let mut params = Map::new();
+    if let Some(ids) = a.get("ids") {
+        params.insert("ids".into(), ids.clone());
+    }
+    let dry = a.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+    match (s_arg(a, "dir")?, dry) {
+        (Some(dir), false) => {
+            let dir = std::path::absolute(dir).map_err(|e| format!("dir: {e}"))?;
+            params.insert("dir".into(), json!(dir.to_string_lossy()));
+        }
+        (None, false) => return Err("pass `dir`, the folder to write to, or `dryRun` to list the assets".into()),
+        _ => {}
+    }
+    exec(b, "file.exportAssets", Value::Object(params)).map(|v| ToolResult::json(&v))
+}
+
+/// `inspect.compare` on a capture file, made absolute here: an attached app runs in another folder.
+fn compare_design(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    let image = s_arg(a, "image")?.filter(|i| !i.trim().is_empty()).ok_or("`image` required: the capture of the built page")?;
+    let path = std::path::absolute(image).map_err(|e| format!("image: {e}"))?;
+    let mut params = Map::new();
+    for key in ["id", "density", "tolerance"] {
+        if let Some(v) = a.get(key) {
+            params.insert(key.into(), v.clone());
+        }
+    }
+    params.insert("path".into(), json!(path.to_string_lossy()));
+    exec(b, "inspect.compare", Value::Object(params)).map(|v| ToolResult::json(&v))
+}
+
+/// `codeConnect.list`, checking source files against `root`, else where this server runs.
+fn component_mappings(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    let mut params = a.clone();
+    let root = std::path::absolute(s_arg(a, "root")?.unwrap_or(".")).map_err(|e| format!("root: {e}"))?;
+    params.insert("root".into(), json!(root.to_string_lossy()));
+    exec(b, "codeConnect.list", Value::Object(params)).map(|v| ToolResult::json(&v))
+}
+
+/// `codeConnect.import` or `.export` with a code repository's connect file, made absolute here: an
+/// attached app runs in another folder.
+fn sync_mappings(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    let command = match s_arg(a, "direction")? {
+        Some("import") => "codeConnect.import",
+        Some("export") => "codeConnect.export",
+        _ => return Err("`direction`: import or export".into()),
+    };
+    let path = std::path::absolute(s_arg(a, "path")?.unwrap_or("figcraft.connect.json")).map_err(|e| format!("path: {e}"))?;
+    exec(b, command, json!({"path": path.to_string_lossy()})).map(|v| ToolResult::json(&v))
+}
+
 fn wait_for_changes(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     b.call("events.poll", Value::Object(a.clone())).map(|v| ToolResult::json(&v))
 }
@@ -1537,6 +1664,18 @@ fn bounds_of(b: &mut dyn Backend, ids: &[u64]) -> Option<(f64, f64, f64, f64)> {
 /// Make paint/effect JSON friendlier than the engine's strict serde (see
 /// [`figcraft_engine::params::normalize_paint`]). The engine reads paints this way itself; effects
 /// still need it here.
+/// [`normalize_props`] on a `node.create` params object's `props` and its children's, all the way down.
+fn normalize_tree(params: &mut Map<String, Value>) {
+    if let Some(Value::Object(p)) = params.get_mut("props") {
+        normalize_props(p);
+    }
+    if let Some(Value::Array(kids)) = params.get_mut("children") {
+        for kid in kids.iter_mut().filter_map(Value::as_object_mut) {
+            normalize_tree(kid);
+        }
+    }
+}
+
 pub fn normalize_props(props: &mut Map<String, Value>) {
     for k in ["fills", "strokes", "effects"] {
         if let Some(v) = props.get_mut(k) {
@@ -1704,11 +1843,11 @@ fn stamp_rev(r: &mut ToolResult, rev: u64) {
         if let Some(rest) = body.strip_prefix('{') {
             let empty = rest.trim_start().starts_with('}');
             let at = t.len() - body.len() + 1;
-            t.insert_str(at, &format!("\"rev\": {rev}{}", if empty { "" } else { "," }));
+            t.insert_str(at, &format!("\"rev\":{rev}{}", if empty { "" } else { "," }));
             return;
         }
     }
-    r.content.push(json!({"type": "text", "text": format!("{{\"rev\": {rev}}}")}));
+    r.content.push(json!({"type": "text", "text": format!("{{\"rev\":{rev}}}")}));
 }
 
 /// What a stale `ifRev` call reports: the revisions it missed and the latest undo steps.
@@ -1837,6 +1976,10 @@ fn run_tool(b: &mut dyn Backend, name: &str, a: &Map<String, Value>, doc_target:
         "export_source" => export_source(b, a),
         "export_many" => export_many(b, a),
         "export_assets" => export_assets(b, a),
+        "export_by_settings" => export_by_settings(b, a),
+        "compare_design" => compare_design(b, a),
+        "component_mappings" => component_mappings(b, a),
+        "sync_mappings" => sync_mappings(b, a),
         "fix_contrast" => fix_contrast(b, a),
         "screenshot" => screenshot(b, a),
         "open_file" => open_file(b, a),
@@ -1869,6 +2012,7 @@ fn run_tool(b: &mut dyn Backend, name: &str, a: &Map<String, Value>, doc_target:
         "history" => history(b, a),
         "auto_name_layers" => auto_name_layers(b, a),
         "wait_for_changes" => wait_for_changes(b, a),
+        "agent_folders" => b.agent_folders().map(|v| ToolResult::json(&v)),
         "diagnostics" => diagnostics(b),
         "use_document" => use_document(b, a),
         "copy_between_documents" => copy_between_documents(b, a),
@@ -1934,16 +2078,19 @@ fn run_tool(b: &mut dyn Backend, name: &str, a: &Map<String, Value>, doc_target:
 
 fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let filter = s_arg(a, "filter")?.map(str::to_lowercase).unwrap_or_default();
+    let brief = match a.get("brief") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err("`brief` must be true or false".into()),
+    };
+    let fields: &[&str] = if brief { &["id", "label", "menu"] } else { &["id", "label", "menu", "params"] };
     let all = b.call("engine.commands", json!({}))?;
     let list: Vec<Value> = all
         .as_array()
         .map(|v| {
             v.iter()
                 .filter(|c| {
-                    filter.is_empty()
-                        || ["id", "label", "menu", "params"]
-                            .iter()
-                            .any(|k| c.get(*k).and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&filter)))
+                    filter.is_empty() || fields.iter().any(|k| c.get(*k).and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&filter)))
                 })
                 .cloned()
                 .collect()
@@ -1966,7 +2113,8 @@ fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResu
         return Err(format!("`offset` {offset} is past the {total} matching commands"));
     }
     // One compact line per command keeps this readable for agents.
-    let mut out = format!("{total} commands (id — label [menu] (shortcut) params; * = undoable):\n");
+    let head = if brief { "id — label [menu] (shortcut); * = undoable" } else { "id — label [menu] (shortcut) params; * = undoable" };
+    let mut out = format!("{total} commands ({head}):\n");
     for c in &list[offset..end] {
         let g = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
         out.push_str(g("id"));
@@ -1981,8 +2129,10 @@ fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResu
         if !g("shortcut").is_empty() {
             out.push_str(&format!(" ({})", g("shortcut")));
         }
-        out.push(' ');
-        out.push_str(g("params"));
+        if !brief {
+            out.push(' ');
+            out.push_str(g("params"));
+        }
         out.push('\n');
     }
     if end < total || offset > 0 {
@@ -2109,8 +2259,12 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
     }
     let dry = flag(a, "dryRun")?;
     flag(a, "keepSelection")?;
+    // Checked before the layer is made, so a bad option changes nothing.
+    let options = inspection_options(a)?;
     let mut params = Map::new();
-    const KNOWN: [&str; 21] = [
+    const KNOWN: [&str; 24] = [
+        "fields",
+        "outline",
         "type",
         "x",
         "y",
@@ -2126,6 +2280,7 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
         "closed",
         "props",
         "select",
+        "children",
         "absolute",
         "dryRun",
         "keepSelection",
@@ -2133,7 +2288,8 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
         "confirm",
         "as",
     ];
-    for k in KNOWN {
+    // `fields` and `outline` shape this tool's answer (`options`); the command never sees them.
+    for k in KNOWN.into_iter().filter(|k| !["fields", "outline"].contains(k)) {
         if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
             params.insert(k.into(), v.clone());
         }
@@ -2147,9 +2303,9 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
         props.extend(p);
     }
     if !props.is_empty() {
-        normalize_props(&mut props);
         params.insert("props".into(), Value::Object(props));
     }
+    normalize_tree(&mut params);
     let mut params = Value::Object(params);
     guard_params(a, &mut params, true)?;
     let (r, changed) = exec_changed(b, "node.create", params)?;
@@ -2157,8 +2313,14 @@ fn create_node(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult
         return Ok(ToolResult::json(&r));
     }
     let id = r.get("id").cloned().ok_or("node.create returned no id")?;
-    let node = b.call("node.get", json!({"id": id, "depth": 0}))?;
-    Ok(with_changed(json!({"id": id, "node": node}), changed))
+    let node = node_get(b, id_arg(&id)?, 0, &options)?;
+    let mut out = json!({"id": id, "node": node});
+    for k in ["warnings", "children"] {
+        if let Some(v) = r.get(k) {
+            out[k] = v.clone();
+        }
+    }
+    Ok(with_changed(out, changed))
 }
 
 fn set_properties(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
@@ -2168,6 +2330,8 @@ fn set_properties(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
     };
     let mut props = props;
     normalize_props(&mut props);
+    // Checked before anything is set, so a bad option changes nothing.
+    let options = inspection_options(a)?;
     let mut params = json!({"props": props});
     let (dry, keep) = (flag(a, "dryRun")?, flag(a, "keepSelection")?);
     for (k, on) in [("dryRun", dry), ("keepSelection", keep)] {
@@ -2216,7 +2380,7 @@ fn set_properties(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
     let mut out = if quiet {
         json!({"ok": true, "ids": ids})
     } else {
-        let nodes: Vec<Value> = ids.iter().take(20).filter_map(|i| b.call("node.get", json!({"id": i, "depth": 0})).ok()).collect();
+        let nodes: Vec<Value> = ids.iter().take(20).filter_map(|&i| node_get(b, i, 0, &options).ok()).collect();
         json!({"ok": true, "nodes": nodes})
     };
     if let Some(m) = matched {
@@ -2375,14 +2539,15 @@ fn budget(a: &Map<String, Value>) -> Result<(usize, usize), String> {
 }
 
 /// What a value's text block would take on the wire. It is sent as a text block, so it is measured
-/// pretty-printed *and* escaped -- escaping adds about a tenth.
+/// as [`ToolResult::json`] writes it *and* escaped -- escaping adds about a tenth.
 fn wire_size(value: &Value) -> usize {
-    let text = serde_json::to_string_pretty(value).unwrap_or_default();
+    let text = serde_json::to_string(value).unwrap_or_default();
     serde_json::to_string(&text).map_or(text.len(), |s| s.len())
 }
 
 /// The document at `depth`, and what its text block would take on the wire. The tree is sent as a
-/// text block, so it is measured pretty-printed *and* escaped -- escaping adds about a tenth.
+/// text block, so it is measured as [`ToolResult::json`] writes it *and* escaped -- escaping adds
+/// about a tenth.
 fn inspect_at(b: &mut dyn Backend, depth: u64, all: bool, options: &Value) -> Result<(Value, usize), String> {
     let mut params = options.clone();
     params["depth"] = json!(depth);
@@ -2392,12 +2557,17 @@ fn inspect_at(b: &mut dyn Backend, depth: u64, all: bool, options: &Value) -> Re
     Ok((value, wire))
 }
 
-/// One layer's subtree at `depth`, and what its text block would take on the wire.
-fn node_at(b: &mut dyn Backend, id: u64, depth: u64, options: &Value) -> Result<(Value, usize), String> {
+/// One layer's subtree at `depth`, with the `fields` / `outline` options applied.
+fn node_get(b: &mut dyn Backend, id: u64, depth: u64, options: &Value) -> Result<Value, String> {
     let mut params = options.clone();
     params["id"] = json!(id);
     params["depth"] = json!(depth);
-    let value = b.call("node.get", params)?;
+    b.call("node.get", params)
+}
+
+/// One layer's subtree at `depth`, and what its text block would take on the wire.
+fn node_at(b: &mut dyn Backend, id: u64, depth: u64, options: &Value) -> Result<(Value, usize), String> {
+    let value = node_get(b, id, depth, options)?;
     let wire = wire_size(&value);
     Ok((value, wire))
 }
@@ -3132,7 +3302,7 @@ fn auto_name_layers(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolR
     exec(b, "layer.autoName", Value::Object(params)).map(|v| ToolResult::json(&v))
 }
 
-fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+fn export_by_settings(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = a.clone();
     params.retain(|_, v| !v.is_null());
     exec(b, "export.assets", Value::Object(params)).map(|v| ToolResult::json(&v))

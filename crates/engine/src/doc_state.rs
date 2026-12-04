@@ -120,12 +120,6 @@ pub struct DocState {
     /// The file on disk as this tab last read or wrote it: a save refuses to replace what another
     /// app (figcraft-cli, say) wrote to it since (#1330).
     pub(crate) on_disk: Option<library::Stamp>,
-    /// The hash of those bytes: a file whose stamp changed but whose bytes did not (a git
-    /// checkout or rebase rewrote it) is not a change.
-    on_disk_hash: Option<u64>,
-    /// Set while the tab shows only the first page of a large `.fig` file and the whole file is
-    /// still being built ([`Session::poll_loading`] swaps it in). The tab is read-only until then.
-    pub(crate) loading: Option<Loading>,
     /// The named layer lists of this tab ([`cmd::idlists`]): session state, not saved in the file.
     pub(crate) id_lists: std::collections::BTreeMap<String, Vec<NodeId>>,
     /// The agent scope fence ([`cmd::safety`]): session state, not saved in the file.
@@ -135,39 +129,19 @@ pub struct DocState {
     /// The layers the last guarded edit (`maxAffected` or `withChanged`) changed, with the document
     /// it left: valid only while that is still the document ([`cmd::verify`] reads it).
     pub(crate) last_touched: Option<(std::sync::Weak<Document>, Vec<NodeId>)>,
+    /// A failed external refresh and its next automatic retry (transient, never saved).
+    pub refresh_failure: Option<cmd::file::RefreshFailure>,
+    /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
+    pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
+    /// The stamp each edited image file had when FigCraft last wrote it (not saved).
+    pub(crate) image_writes: BTreeMap<String, file_access::Stamp>,
     /// Where each page's view was left in this session (its centre and zoom; see
     /// [`Self::open_page`]; not saved).
-    page_views: BTreeMap<NodeId, (f64, f64, f64)>,
+    pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
+    /// The canvas fits the page's content when it first gets its size. Off when the view was
+    /// restored from where the file was left ([`Session::restore_view`]).
+    pub fit_when_sized: bool,
 }
-
-/// The whole file on its way to a tab opened page-first (see [`cmd::file::preload_staged`]).
-#[derive(Clone)]
-pub(crate) struct Loading(Arc<std::sync::Mutex<std::sync::mpsc::Receiver<cmd::file::Preloaded>>>);
-
-impl Loading {
-    pub(crate) fn new(rx: std::sync::mpsc::Receiver<cmd::file::Preloaded>) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(rx)))
-    }
-
-    /// The result when it has arrived; an error when the worker ended without one.
-    pub(crate) fn poll(&self) -> Option<std::result::Result<cmd::file::Preloaded, ()>> {
-        use std::sync::mpsc::TryRecvError;
-        match self.0.lock().ok()?.try_recv() {
-            Ok(done) => Some(Ok(done)),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(())),
-        }
-    }
-}
-
-impl std::fmt::Debug for Loading {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Loading")
-    }
-}
-
-/// Why edits are refused while the rest of a file is still loading.
-pub const LOADING_READ_ONLY: &str = "the file's other pages are still loading: wait for them before editing or saving";
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
 /// preview ends, which puts the document back as it was.
@@ -231,41 +205,18 @@ impl DocState {
             last_duplicate: None,
             images_left_in_file: None,
             on_disk: None,
-            on_disk_hash: None,
-            loading: None,
             id_lists: Default::default(),
             fence: None,
             changesets: Default::default(),
             last_touched: None,
+            refresh_failure: None,
+            image_edits: Vec::new(),
+            image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
+            fit_when_sized: true,
         };
         st.zoom_to_fit();
         st
-    }
-
-    /// Whether the tab shows only the first page of a file whose other pages are still loading.
-    pub fn is_loading(&self) -> bool {
-        self.loading.is_some()
-    }
-
-    /// Replaces the first page this tab was opened with by the whole file `loaded`: same tab, view
-    /// and page (by position); no selection, undo steps or edits (the tab was read-only).
-    pub(crate) fn finish_loading(&mut self, loaded: figcraft_format::Loaded) {
-        let page = self.doc.pages.iter().position(|p| *p == self.page);
-        let mut whole = Self::new(loaded.doc, self.path.clone()).with_versions(loaded.versions).with_branches(loaded.branches);
-        whole.uid = self.uid;
-        whole.view = self.view.clone();
-        whole.view_from_prefs = self.view_from_prefs;
-        whole.on_disk = self.on_disk.clone();
-        whole.on_disk_hash = self.on_disk_hash;
-        whole.id_lists = std::mem::take(&mut self.id_lists);
-        whole.fence = self.fence.take();
-        whole.changesets = std::mem::take(&mut self.changesets);
-        whole.last_touched = self.last_touched.take();
-        if let Some(p) = page.and_then(|i| whole.doc.pages.get(i)) {
-            whole.page = *p;
-        }
-        *self = whole;
     }
 
     pub fn with_images_left_in_file(mut self, path: &str, count: usize) -> Self {
@@ -276,36 +227,87 @@ impl DocState {
     /// The file changed on disk since this tab read or wrote it (another app, figcraft-cli or an agent saved it).
     pub fn changed_on_disk(&self) -> bool {
         match (&self.on_disk, self.path.as_deref()) {
-            (Some(read), Some(p)) => {
-                // Touched is not changed: the bytes decide when the stamp differs.
-                library::stat(p).ok().as_ref().is_some_and(|now| now != read)
-                    && (self.on_disk_hash.is_none() || library::content_hash(p) != self.on_disk_hash)
-            }
+            (Some(read), Some(p)) => library::stat(p).ok().as_ref().is_some_and(|now| now != read),
             _ => false,
         }
     }
 
-    /// The tab's file now holds what this tab read or wrote.
+    /// The tab's file now holds what this tab read or wrote; any failed refresh is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
-        let stamp = self.path.as_deref().and_then(|p| library::stat(p).ok());
-        self.set_on_disk(stamp);
-    }
-
-    /// Remember `stamp` (taken before the file was read) as the file's state, with its bytes' hash
-    /// when the file did not change while hashing.
-    pub(crate) fn set_on_disk(&mut self, stamp: Option<library::Stamp>) {
-        self.on_disk_hash = None;
-        if let (Some(stamp), Some(p)) = (&stamp, self.path.as_deref()) {
-            let hash = library::content_hash(p);
-            if library::stat(p).ok().as_ref() == Some(stamp) {
-                self.on_disk_hash = hash;
-            }
-        }
-        self.on_disk = stamp;
+        self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
+        self.refresh_failure = None;
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
         self.images_left_in_file.as_ref().filter(|(file, _)| file_access::same_file(file, path)).map(|(_, count)| *count)
+    }
+
+    /// Before replacing `path` on disk with a newly streamed archive holding `live`, pin
+    /// (materialize into memory) any lazy image held in undo/redo/saved/preview snapshots whose
+    /// backing store points to `path` and that the new file won't hold the same bytes for under
+    /// its key (absent from `live`, or replaced there), and return all matching
+    /// backing stores so their open file handles can be released across the atomic rename (#1313).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pin_lazy_images_before_replace(
+        &mut self,
+        path: &str,
+        live: &BTreeMap<String, figcraft_doc::ImageData>,
+    ) -> crate::Result<Vec<Arc<dyn figcraft_doc::ImageLoader>>> {
+        let mut seen = BTreeSet::new();
+        let mut stores = Vec::new();
+        let mut pinned_cache: BTreeMap<(u64, String), figcraft_doc::ImageData> = BTreeMap::new();
+        let mut pin_doc = |doc_arc: &mut Arc<Document>| -> crate::Result<()> {
+            let mut to_pin: Vec<(String, figcraft_doc::ImageData)> = Vec::new();
+            for (k, img) in &doc_arc.images {
+                if let Some(loader) = img.loader()
+                    && let Some(src) = loader.source_path()
+                    && file_access::same_file(src, path)
+                {
+                    if seen.insert(loader.store_id()) {
+                        stores.push(Arc::clone(loader));
+                    }
+                    if live.get(k) != Some(img) {
+                        let pinned = if let Some(cached) = pinned_cache.get(&(loader.store_id(), k.clone())) {
+                            cached.clone()
+                        } else {
+                            let materialized = img.materialize().ok_or_else(|| {
+                                crate::EngineError::Other(format!("failed to read image '{k}' from '{path}' to preserve undo history before saving"))
+                            })?;
+                            pinned_cache.insert((loader.store_id(), k.clone()), materialized.clone());
+                            materialized
+                        };
+                        to_pin.push((k.clone(), pinned));
+                    }
+                }
+            }
+            if !to_pin.is_empty() {
+                let doc_mut = Arc::make_mut(doc_arc);
+                for (k, pinned) in to_pin {
+                    doc_mut.images.insert(k, pinned);
+                }
+            }
+            Ok(())
+        };
+        pin_doc(&mut self.saved_doc)?;
+        if let Some(c) = self.checkpoint.as_mut() {
+            pin_doc(c)?;
+        }
+        for e in &mut self.history.undo {
+            pin_doc(&mut e.doc)?;
+        }
+        for e in &mut self.history.redo {
+            pin_doc(&mut e.doc)?;
+        }
+        if let Some(i) = self.interaction.as_mut() {
+            pin_doc(&mut i.doc)?;
+        }
+        if let Some(p) = self.preview.as_mut() {
+            pin_doc(&mut p.doc)?;
+        }
+        if let Some(t) = self.text_preview.as_mut() {
+            pin_doc(t)?;
+        }
+        Ok(stores)
     }
 
     /// The selected ruler guide (its owner and index): it counts while no layer is selected and it
@@ -433,6 +435,29 @@ impl DocState {
         self.page = page;
         match self.page_views.get(&page) {
             Some(&(cx, cy, zoom)) => (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom),
+            None => self.zoom_to_fit(),
+        }
+    }
+
+    /// Each page's view as left: the one shown now at its current view, the others shown in this
+    /// session at theirs.
+    pub(crate) fn page_views(&self) -> impl Iterator<Item = (NodeId, (f64, f64, f64))> + '_ {
+        let shown = (self.page, (self.view.cx, self.view.cy, self.view.zoom));
+        self.page_views.iter().filter(|(p, _)| **p != self.page).map(|(p, v)| (*p, *v)).chain(std::iter::once(shown))
+    }
+
+    /// Take `views` as where their pages were left, and show `page` (or the page shown now) at
+    /// its view. With one, the canvas keeps it instead of fitting the page when it gets its size.
+    pub(crate) fn show_views(&mut self, page: Option<NodeId>, views: impl IntoIterator<Item = (NodeId, (f64, f64, f64))>) {
+        self.page_views.extend(views);
+        if let Some(page) = page {
+            self.page = page;
+        }
+        match self.page_views.get(&self.page) {
+            Some(&(cx, cy, zoom)) => {
+                (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom);
+                self.fit_when_sized = false;
+            }
             None => self.zoom_to_fit(),
         }
     }

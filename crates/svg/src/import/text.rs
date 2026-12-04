@@ -360,12 +360,12 @@ fn add_layer(cx: &mut Ctx, layer: TextLayer<'_, '_, '_>) {
     }
     td.normalize();
     let name = if t.id().is_empty() { first.text.chars().take(64).collect() } else { layer_name(t.id(), "Text") };
-    let mut n = Node::new(cx.doc.alloc_id(), NodeKind::Text(Box::new(td)), name, w, h);
+    let mut n = Node::new(cx.doc.alloc_id(), NodeKind::Text(td.into()), name, w, h);
     n.transform = transform;
     n.fills = base_fill;
     if let Some(st) = spans.first().and_then(|sp| sp.stroke()) {
         n.strokes = paint(cx, st.paint(), st.opacity().get(), target).into_iter().collect();
-        n.stroke = super::stroke_props(st, s, true).into();
+        n.stroke = super::stroke_props(st, s, true);
     }
     cx.add(n, parent);
 }

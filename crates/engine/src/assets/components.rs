@@ -51,17 +51,18 @@ mod variants;
 pub use cycles::{
     break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
 };
-pub use diff::{diff_groups, property_owners, set_boolean_default, variable_groups};
+pub(crate) use diff::keep_inherited_overrides;
+pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
 pub use guard::{check_override_edit, check_structure_edit, refused_override, unlink_layers};
-pub(crate) use instances::copy_group;
-pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, sync_instance};
+pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
+pub(crate) use instances::{copy_group, path_map};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
 #[cfg(test)]
 use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
-pub use sync::{constrain_resized, keep_text_overrides};
+pub use sync::keep_text_overrides;
 pub use variants::{default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props};
 
 /// Nesting limit for instances inside instances.
@@ -75,6 +76,7 @@ pub const OVERRIDE_GROUPS: &[&str] = &[
     "effects",
     "opacity",
     "visible",
+    "locked",
     "name",
     "corners",
     "characters",
@@ -339,6 +341,8 @@ pub fn prop_default_value(d: &PropDef) -> Value {
     }
 }
 
+#[cfg(test)]
+mod nested_binding_tests;
 #[cfg(test)]
 mod rebase_source_tests;
 

@@ -14,6 +14,9 @@ pub enum EngineError {
     NoNode(NodeId),
     #[error("{0}")]
     Other(String),
+    /// The default decoder budget was reached and the larger per-file budget is available.
+    #[error("{0}")]
+    FigImportBudget(String),
     /// A preview was asked for with no gesture open (something committed it under a held button).
     /// Not for the user: the canvas drops it, as the drag it belonged to is over.
     #[error("no gesture in progress")]
@@ -42,6 +45,7 @@ impl EngineError {
     pub(crate) fn at_step(self, step: usize, command: &str) -> Self {
         match self {
             EngineError::BadParams { cmd, msg } => EngineError::BadParams { cmd, msg: format!("step {step} ({command}): {msg}") },
+            EngineError::FigImportBudget(msg) => EngineError::FigImportBudget(format!("step {step} ({command}): {msg}")),
             EngineError::Disabled(cmd, msg) => EngineError::Disabled(cmd, format!("step {step} ({command}): {msg}")),
             EngineError::Internal { cmd, msg } => EngineError::Internal { cmd, msg: format!("step {step} ({command}): {msg}") },
             EngineError::Waiting | EngineError::UnknownCommand(_) => self,

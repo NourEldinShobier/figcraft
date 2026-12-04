@@ -233,7 +233,7 @@ fn stroke_only_text_operands_use_glyphs_instead_of_the_text_box() {
     let b = d.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 400.0, 100.0).unwrap();
     let mut text = TextData::new("Hi");
     text.style.font_size = 32.0;
-    let id = d.create(b, NodeKind::Text(Box::new(text)), "text", 0.0, 0.0, 400.0, 100.0).unwrap();
+    let id = d.create(b, NodeKind::Text(text.into()), "text", 0.0, 0.0, 400.0, 100.0).unwrap();
     let n = d.get_mut(id).unwrap();
     n.fills.clear();
     n.strokes = vec![Paint::solid(Color::BLACK)];
@@ -272,82 +272,4 @@ fn rounded_side_borders_follow_their_corners_in_booleans() {
     assert_ne!(p.winding(Point::new(50.0, 4.0)), 0, "top border");
     assert_eq!(p.winding(Point::new(3.0, 3.0)), 0, "the rounded corner leaves the square's tip out");
     assert_eq!(p.winding(Point::new(50.0, 50.0)), 0, "hollow inside");
-}
-
-/// A boolean group's own corner radius rounds its result: an L of two rectangles gets its convex
-/// corners cut and its inner corner filled, where without a radius both stay sharp.
-#[test]
-fn boolean_corner_radius_rounds_the_result() {
-    use figcraft_geom::Point;
-    let l_shape = |radius: f64| {
-        let mut d = Document::new("round");
-        let p = d.first_page().unwrap();
-        let b = d.create(p, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 0.0, 0.0).unwrap();
-        d.get_mut(b).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-        d.create(b, NodeKind::Rectangle, "tall", 10.0, 10.0, 20.0, 60.0).unwrap();
-        d.create(b, NodeKind::Rectangle, "wide", 10.0, 50.0, 80.0, 20.0).unwrap();
-        d.fit_to_children(b).unwrap();
-        d.get_mut(b).unwrap().corners.radii = [radius; 4];
-        (outline(&d, b), render(&d, p))
-    };
-    let (sharp, sharp_px) = l_shape(0.0);
-    let (round, round_px) = l_shape(6.0);
-    // Inner corner at (30, 50) (the outline is in the group's own space, 10 left and up): its notch is empty when sharp and filled when rounded.
-    assert_eq!(sharp.winding(Point::new(21.0, 39.0)), 0);
-    assert_ne!(round.winding(Point::new(21.0, 39.0)), 0);
-    assert!(!dark(&sharp_px, 31, 49) && dark(&round_px, 31, 49));
-    // The outer top-left corner at (10, 10) is cut.
-    assert_ne!(sharp.winding(Point::new(0.5, 0.5)), 0);
-    assert_eq!(round.winding(Point::new(0.5, 0.5)), 0);
-    // The middle of an edge is untouched.
-    assert_ne!(round.winding(Point::new(10.0, 1.0)), 0);
-}
-
-/// Corner smoothing on a boolean group changes the corner profile (the continuous-corner curve starts further out and bulges
-/// further toward the point than a circle of the same radius); the edge middles stay.
-#[test]
-fn boolean_corner_smoothing_reshapes_the_rounding() {
-    use figcraft_geom::Point;
-    let rounded = |smoothing: f64| {
-        let mut d = Document::new("smooth");
-        let p = d.first_page().unwrap();
-        let b = d.create(p, NodeKind::BooleanOp { op: BoolOp::Union }, "B", 0.0, 0.0, 0.0, 0.0).unwrap();
-        d.create(b, NodeKind::Rectangle, "tall", 10.0, 10.0, 20.0, 60.0).unwrap();
-        d.create(b, NodeKind::Rectangle, "wide", 10.0, 50.0, 80.0, 20.0).unwrap();
-        d.fit_to_children(b).unwrap();
-        let n = d.get_mut(b).unwrap();
-        n.corners.radii = [6.0; 4];
-        n.corners.smoothing = smoothing;
-        outline(&d, b)
-    };
-    let (plain, smooth) = (rounded(0.0), rounded(1.0));
-    assert_eq!(smooth.winding(Point::new(0.3, 0.3)), 0, "but still cuts the tip");
-    assert_ne!(smooth.winding(Point::new(15.0, 1.0)), 0);
-    let (sa, pa) = (smooth.area().abs(), plain.area().abs());
-    assert!((sa - pa).abs() > 0.5, "{sa} vs {pa}");
-}
-
-#[test]
-fn a_stored_outline_is_drawn_until_an_operand_changes() {
-    use figcraft_doc::StoredOutline;
-    use figcraft_geom::Point;
-    let (mut d, _, b, kids) = row_of_squares(BoolOp::Union, 2);
-    // Stored result: a square the operands never produce, saved at half the group's size, so it
-    // is drawn scaled by two.
-    let (w, h) = (d.node(b).unwrap().width, d.node(b).unwrap().height);
-    let mut sq = BezPath::new();
-    sq.move_to((25.0, 25.0));
-    sq.line_to((35.0, 25.0));
-    sq.line_to((35.0, 35.0));
-    sq.line_to((25.0, 35.0));
-    sq.close_path();
-    d.get_mut(b).unwrap().outline = Some(Box::new(StoredOutline::new(sq, w / 2.0, h / 2.0, false)));
-    let p = outline(&d, b);
-    assert_ne!(p.winding(Point::new(60.0, 60.0)), 0, "stored outline, scaled");
-    assert_eq!(p.winding(Point::new(15.0, 15.0)), 0, "not the computed union");
-    // Editing an operand drops it for the computed union.
-    d.get_mut(kids[0]).unwrap().width = 30.0;
-    let p = outline(&d, b);
-    assert_ne!(p.winding(Point::new(15.0, 15.0)), 0, "computed again");
-    assert_eq!(p.winding(Point::new(60.0, 60.0)), 0);
 }

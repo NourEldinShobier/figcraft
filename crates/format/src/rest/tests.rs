@@ -290,8 +290,6 @@ fn vectors_ellipses_stars_and_booleans() {
     counted["pointCount"] = json!(6);
     let mut boolean = base("Bool", "BOOLEAN_OPERATION");
     boolean["booleanOperation"] = json!("SUBTRACT");
-    boolean["fillGeometry"] = json!([{"path": "M0 0L15 0L15 15Z", "windingRule": "NONZERO"}]);
-    boolean["outlineSize"] = json!({"x": 15, "y": 15});
     boolean["cornerRadius"] = json!(12);
     boolean["cornerSmoothing"] = json!(0.6);
     boolean["children"] =
@@ -315,8 +313,6 @@ fn vectors_ellipses_stars_and_booleans() {
     assert!(matches!(b.kind, NodeKind::BooleanOp { op: BoolOp::Subtract }));
     assert_eq!(b.children.len(), 2);
     assert!(close(b.width, 15.0), "booleans wrap their children");
-    let o = b.outline.as_deref().expect("stored outline");
-    assert_eq!((o.path.elements().len(), o.width, o.height, o.even_odd), (4, 15.0, 15.0, false));
     assert_eq!(b.corners.radii, [12.0; 4], "a boolean group keeps its corner radius");
     assert!(close(b.corners.smoothing, 0.6));
 }
@@ -330,7 +326,7 @@ fn text_styles_and_runs() {
          "style": {"fontFamily": "Inter", "fontPostScriptName": "Inter-Regular", "fontStyle": "Regular", "fontWeight": 400, "fontSize": 24,
                    "lineHeightPx": 29, "lineHeightUnit": "INTRINSIC_%", "letterSpacing": 0, "textAlignHorizontal": "CENTER",
                    "textAlignVertical": "CENTER", "textAutoResize": "HEIGHT", "textCase": "UPPER", "textDecoration": "UNDERLINE",
-                   "paragraphSpacing": 8, "paragraphIndent": 4, "leadingTrim": "CAP_HEIGHT", "openTypeFlags": {"LIGA": 0, "ss01": 1}},
+                   "paragraphSpacing": 8, "paragraphIndent": 4, "leadingTrim": "CAP_HEIGHT", "opentypeFlags": {"LIGA": 0, "ss01": 1}},
          // UTF-16 code units: the emoji takes two.
          "characterStyleOverrides": [0, 1, 1, 2],
          "styleOverrideTable": {"1": {"fontWeight": 700}, "2": {"fills": [solid(1.0, 0.0, 0.0)], "hyperlink": {"type": "URL", "url": "https://example.com"}}},
@@ -770,18 +766,6 @@ fn the_fig_import_sets_its_own_layer_cap() {
     let (doc, warnings) = import_with_networks(&file(json!([page("Page", Value::Array(few))])), &no_images, Vec::new(), 4).unwrap();
     assert_eq!(doc.node_count(), 5);
     assert!(warnings.iter().any(|w| w.contains("more than 4 layers")), "{warnings:?}");
-}
-
-#[test]
-fn boolean_group_keeps_its_corner_radius() {
-    let (doc, _) = one(json!([
-        {"id": "2:1", "name": "Merged", "type": "BOOLEAN_OPERATION", "booleanOperation": "UNION", "relativeTransform": at(0.0, 0.0),
-         "size": {"x": 40, "y": 40}, "cornerRadius": 12, "cornerSmoothing": 1.0,
-         "children": [{"id": "2:2", "name": "Part", "type": "RECTANGLE", "relativeTransform": at(0.0, 0.0), "size": {"x": 40, "y": 40}}]}
-    ]));
-    let merged = named(&doc, "Merged");
-    assert!(matches!(merged.kind, NodeKind::BooleanOp { .. }));
-    assert_eq!(merged.corners.radii, [12.0; 4]);
 }
 
 /// Angles written many turns round keep the arc they draw: the sweep is the difference as

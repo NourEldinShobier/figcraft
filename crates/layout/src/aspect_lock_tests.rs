@@ -9,7 +9,7 @@ fn frame(d: &mut Document, mode: LayoutMode, (w, h): (f64, f64), (sh, sv): (Sizi
     let p = d.first_page().unwrap();
     let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, w, h).unwrap();
     let n = d.get_mut(f).unwrap();
-    n.layout = Some(Box::new(AutoLayout { mode, gap: 0.0, padding: [0.0; 4], ..Default::default() }));
+    n.layout = Some(AutoLayout { mode, gap: 0.0, padding: [0.0; 4], ..Default::default() });
     n.child_layout.sizing_h = sh;
     n.child_layout.sizing_v = sv;
     f
@@ -20,7 +20,7 @@ fn child(d: &mut Document, parent: NodeId, (w, h): (f64, f64), locked: bool, (sh
     let c = d.create(parent, NodeKind::Rectangle, "R", 0.0, 0.0, w, h).unwrap();
     let n = d.get_mut(c).unwrap();
     n.constrain_proportions = locked;
-    n.aspect_ratio = locked.then_some(w / h);
+    n.aspect_ratio = if locked { (w / h) as f32 } else { 0.0 };
     n.child_layout.sizing_h = sh;
     n.child_layout.sizing_v = sv;
     c
@@ -105,7 +105,7 @@ fn a_lock_without_a_stored_ratio_keeps_the_current_one() {
     let mut d = Document::new("t");
     let f = frame(&mut d, LayoutMode::Horizontal, (300.0, 10.0), (Sizing::Fixed, Sizing::Hug));
     let c = child(&mut d, f, (200.0, 100.0), true, (Sizing::Fill, Sizing::Hug));
-    d.get_mut(c).unwrap().aspect_ratio = None;
+    d.get_mut(c).unwrap().aspect_ratio = 0.0;
     settle(&mut d, f);
     assert_eq!(size(&d, c), (300.0, 150.0));
 }

@@ -61,8 +61,14 @@ document, use_document sets another) without touching the user's tab; `document`
 and `documents` (\"all\" or a list) on find_nodes, set_properties, run_command and get_nodes runs it in each file, \
 e.g. to change every screen that has an element; copy_between_documents moves layers across files. The same element repeated on several screens is a family: find_similar lists a layer's twins, set_properties results show them as similarOn, and propagate_change (previewed until confirm) copies a change to them. \
 Call checkpoint before a big change (restore_version goes back). \
+Design review: design.audit {scope} reports spacing, radii, type, colour, contrast, copy and naming findings \
+with severities; design.fix repairs the fixable ones as one undo step; design.rules lists the rules and \
+presets; design.configure {preset, grid, radii, brand, disabled} sets the file's design system, and \
+design.assert {failOn, minScore} is a read-only CI gate. \
 Resources: figcraft://document, figcraft://node/{id}, figcraft://command/{id}, figcraft://comments. \
-prompts/list has workflows, including fix_comments.";
+A layer link the user copied (Copy link to selection, Cmd/Ctrl+L: figcraft://node/{id}) works wherever a layer id \
+goes, and as that layer's resource. \
+prompts/list has workflows, including fix_comments, design_review and implement_design (build the selected design in a codebase).";
 
 /// An MCP server bound to one backend.
 pub struct Server {
@@ -157,6 +163,10 @@ impl Backend for AsAgent<'_> {
 
     fn window_png(&mut self, window: u64) -> Result<Vec<u8>, String> {
         self.inner.window_png(window)
+    }
+
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        self.inner.agent_folders()
     }
 }
 
@@ -413,7 +423,15 @@ impl Server {
     fn roots_note(&self) -> String {
         let Some(r) = &self.roots else { return String::new() };
         let j = r.to_json();
-        format!(" Files: only these folders may be read: {}; written: {} (any other path is refused).", j["read"], j["write"])
+        let files = format!(" Files: only these folders may be read: {}; written: {} (any other path is refused).", j["read"], j["write"]);
+        if r.allowed_servers().is_empty() {
+            files
+        } else {
+            format!(
+                "{files} Collaboration: may only join links on {} and publish or share files there; other network requests are refused.",
+                j["allowedServers"]
+            )
+        }
     }
 
     fn notification(&mut self, method: &str) {
@@ -493,7 +511,7 @@ impl Server {
                     resources::ReadError::NotFound(uri) => (RESOURCE_NOT_FOUND, format!("resource not found: {uri}")),
                     resources::ReadError::Backend(why) => (INTERNAL_ERROR, why),
                 })?;
-                Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]}))
+                Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&v).unwrap_or_default()}]}))
             }
             "prompts/list" => Ok(prompts::list()),
             "prompts/get" => {

@@ -40,7 +40,9 @@ pub fn write_source(doc: &Document, out: &str) -> Result<usize> {
         if !doc.images.is_empty() {
             file_access::create_dir_all(join(out, &["images"]))?;
             for (hash, img) in &doc.images {
-                write(&join(out, &["images", hash]), &img.bytes)?;
+                if let Some(bytes) = img.bytes() {
+                    write(&join(out, &["images", hash]), &bytes)?;
+                }
             }
         }
     } else {

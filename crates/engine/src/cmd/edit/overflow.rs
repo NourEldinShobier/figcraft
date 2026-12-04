@@ -34,7 +34,7 @@ fn problems(doc: &Document, n: &Node, frame: Option<&Node>) -> Vec<(&'static str
             }
         } else if clips {
             // The box fits; what is painted around it (shadows, blurs, outside strokes) may not.
-            let painted = past(n.own_paint_bounds(doc.frame_relative(n.id)));
+            let painted = past(n.own_export_bounds(doc.frame_relative(n.id)));
             if !painted.is_empty() {
                 out.push(("effect-clipped", painted));
             }

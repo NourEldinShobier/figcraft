@@ -7,12 +7,14 @@ use std::net::TcpListener;
 use figcraft_mcp::{Attached, Backend, Headless, Server};
 use serde_json::{Value, json};
 
-fn token() -> figcraft_collab_net::control_auth::ControlToken {
-    figcraft_collab_net::control_auth::ControlToken::new("test_control_token_with_32_chars").unwrap()
+const TOKEN: &str = "test_control_token_with_32_chars";
+
+fn connect_with_token(addr: &str) -> std::io::Result<Attached> {
+    Attached::connect(addr).map(|a| a.with_token(TOKEN))
 }
 
 fn attach(port: u16) -> Attached {
-    Attached::connect_with_token(&format!("127.0.0.1:{port}"), token()).unwrap()
+    connect_with_token(&format!("127.0.0.1:{port}")).unwrap()
 }
 
 fn fake_app() -> u16 {
@@ -75,7 +77,7 @@ fn attached_backend_forwards_everything() {
 
 #[test]
 fn remote_destinations_are_rejected_before_connecting() {
-    let result = Attached::connect_with_token("192.0.2.1:7979", token());
+    let result = connect_with_token("192.0.2.1:7979");
     let error = match result {
         Ok(_) => panic!("remote destination unexpectedly accepted"),
         Err(error) => error,
@@ -120,7 +122,7 @@ fn an_attached_agent_comments_under_its_own_name() {
 #[test]
 fn attached_to_nothing_fails_cleanly() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert!(Attached::connect_with_token(&format!("127.0.0.1:{port}"), token()).is_err());
+    assert!(connect_with_token(&format!("127.0.0.1:{port}")).is_err());
 }
 
 #[test]

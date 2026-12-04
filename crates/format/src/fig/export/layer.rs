@@ -1,8 +1,8 @@
 use super::common::{export_setting, layout_grid, outlined, prop_type, variant_pairs};
 use super::{
     AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, KEY, Kv, LAYERS, LayoutMode, MAX_DEPTH, MainAlign,
-    MaskType, Node, NodeId, NodeKind, PropDef, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int,
-    matrix, o, position, root_fields, s, u, xy,
+    MaskType, Node, NodeId, NodeKind, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o,
+    position, root_fields, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -175,9 +175,6 @@ impl<'d> Exporter<'d> {
                         f.push(("componentPropDefs", arr(defs)));
                     }
                 }
-                if props.values().any(|d| matches!(d, PropDef::Slot { .. })) {
-                    self.warn("slot properties were left out");
-                }
                 if !description.is_empty() {
                     f.push(("symbolDescription", s(description)));
                 }
@@ -197,6 +194,9 @@ impl<'d> Exporter<'d> {
             _ => {}
         }
         let boxy = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Section { .. });
+        if boxy && !n.corners.style.is_round() {
+            self.warn("chamfered and concave corners use outline geometry; .fig has no editable corner style");
+        }
         if (boxy || matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. }))
             && let Some(p) = figcraft_doc::geometry::shape_path(n)
         {
@@ -227,9 +227,14 @@ impl<'d> Exporter<'d> {
         let bound = self.bound(n);
         // Text whose own style sets fills paints with them (the layer's fills only show through
         // runs); a variable bound to the layer's fill colours the layer's.
-        let own_fills = n.kind.text().and_then(|t| t.style.fills.as_ref());
-        let fills = match own_fills {
-            Some(own) => self.paints(own, true, &Bound::default()),
+        let fills = match &n.kind {
+            NodeKind::Text(t) if t.style.fills.is_some() => {
+                if let Some(own) = &t.style.fills {
+                    self.paints(own, true, &Bound::default())
+                } else {
+                    self.paints(&n.fills, true, &bound)
+                }
+            }
             _ => self.paints(&n.fills, true, &bound),
         };
         let strokes = self.paints(&n.strokes, false, &bound);
@@ -332,11 +337,16 @@ impl<'d> Exporter<'d> {
         {
             self.warn("Developer Mode annotations, statuses, resources, measurements and code links were left out");
         }
+        // The identity a paste records (#2022) and the library key an import leaves on an unlinked
+        // instance (#2442) are FigCraft's own bookkeeping, not plugin data.
+        let own = |k: &str| {
+            matches!(k, "fig.main" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS) || figcraft_doc::FIGMA_IDENTITY_KEYS.contains(&k)
+        };
         // The layer key is kept as plugin data (`figcraft` / `key`), which the import puts back.
         if let Some(k) = n.key() {
             f.push(("pluginData", arr(vec![o(vec![("pluginID", s(KEY.0)), ("value", s(k)), ("key", s(KEY.1))])])));
         }
-        if n.plugin_data.keys().any(|k| k != figcraft_doc::key::KEY_FIELD) {
+        if n.plugin_data.keys().any(|k| k != figcraft_doc::key::KEY_FIELD && !own(k)) {
             self.warn("plugin data was left out");
         }
     }

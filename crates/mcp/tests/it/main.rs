@@ -21,15 +21,22 @@ mod bulk_safety_tool;
 mod cancel_progress;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod changesets_tool;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod code_connect;
 #[allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod common;
+mod compare_design;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
 mod contrast_assets_tools;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod create_warnings;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod design_context_extras;
 mod design_system_index_tool;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod diff_tools;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod export_assets;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_hidden_roots;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -46,7 +46,6 @@ fn ok_reply(text: &str) -> Vec<u8> {
 /// A restarted app makes a new token: the next request carries it, and the restart is counted.
 #[test]
 fn a_new_token_is_counted_as_a_restart_and_sent_with_the_next_request() {
-    use figcraft_collab_net::control_auth::ControlToken;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let app = std::thread::spawn(move || {
@@ -58,11 +57,11 @@ fn a_new_token_is_counted_as_a_restart_and_sent_with_the_next_request() {
         serde_json::from_str::<serde_json::Value>(&line).unwrap()["token"].clone()
     });
     let (old, new) = ("a".repeat(22), "b".repeat(22));
-    let mut a = Attached::connect_with_token(&format!("127.0.0.1:{port}"), ControlToken::new(&old).unwrap()).unwrap();
+    let mut a = Attached::connect(&format!("127.0.0.1:{port}")).unwrap().with_token(old.clone());
     assert_eq!(a.restarts(), 0);
-    a.adopt_token(ControlToken::new(&old).unwrap());
+    a.adopt_token(old.clone());
     assert_eq!(a.restarts(), 0, "the same token is not a restart");
-    a.adopt_token(ControlToken::new(&new).unwrap());
+    a.adopt_token(new.clone());
     assert_eq!(a.restarts(), 1);
     a.call("engine.commands", json!({})).unwrap();
     assert_eq!(app.join().unwrap(), json!(new), "the request carries the new token");
@@ -87,15 +86,8 @@ fn a_raised_timeout_is_asked_for_on_each_request() {
         }
         lines
     });
-    Attached::connect_with_token(&format!("127.0.0.1:{port}"), figcraft_collab_net::control_auth::ControlToken::new(&"a".repeat(43)).unwrap())
-        .unwrap()
-        .call("engine.commands", json!({}))
-        .unwrap();
-    let mut long =
-        Attached::connect_with_token(&format!("127.0.0.1:{port}"), figcraft_collab_net::control_auth::ControlToken::new(&"a".repeat(43)).unwrap())
-            .unwrap()
-            .with_timeout(Duration::from_secs(300))
-            .unwrap();
+    Attached::connect(&format!("127.0.0.1:{port}")).unwrap().call("engine.commands", json!({})).unwrap();
+    let mut long = Attached::connect(&format!("127.0.0.1:{port}")).unwrap().with_timeout(Duration::from_secs(300)).unwrap();
     long.call("engine.commands", json!({})).unwrap();
     let lines = app.join().unwrap();
     assert_eq!(lines[0].get("timeoutMs"), None, "{:?}", lines[0]);
@@ -105,9 +97,7 @@ fn a_raised_timeout_is_asked_for_on_each_request() {
 #[test]
 fn an_oversized_reply_is_refused_and_the_next_call_reconnects() {
     let (port, done, fake) = fake_app(vec![vec![b'x'; 200], ok_reply("fine")]);
-    let mut app =
-        Attached::connect_with_token(&format!("127.0.0.1:{port}"), figcraft_collab_net::control_auth::ControlToken::new(&"a".repeat(43)).unwrap())
-            .unwrap();
+    let mut app = Attached::connect(&format!("127.0.0.1:{port}")).unwrap();
     app.max_reply = 64;
     let err = app.call("engine.commands", json!({})).unwrap_err();
     assert!(err.contains("reply larger than"), "{err}");
@@ -121,9 +111,7 @@ fn an_oversized_reply_is_refused_and_the_next_call_reconnects() {
 fn a_reply_at_the_limit_is_read() {
     let reply = ok_reply("at the limit");
     let (port, done, fake) = fake_app(vec![reply.clone()]);
-    let mut app =
-        Attached::connect_with_token(&format!("127.0.0.1:{port}"), figcraft_collab_net::control_auth::ControlToken::new(&"a".repeat(43)).unwrap())
-            .unwrap();
+    let mut app = Attached::connect(&format!("127.0.0.1:{port}")).unwrap();
     app.max_reply = reply.len() - 1; // the newline doesn't count
     assert_eq!(app.call("engine.commands", json!({})).unwrap(), json!("at the limit"));
     finish(done, fake, 1);
@@ -132,9 +120,7 @@ fn a_reply_at_the_limit_is_read() {
 #[test]
 fn a_reply_that_is_not_utf8_is_an_error() {
     let (port, done, fake) = fake_app(vec![b"{\"ok\": true, \"result\": \"\xff\"}\n".to_vec()]);
-    let mut app =
-        Attached::connect_with_token(&format!("127.0.0.1:{port}"), figcraft_collab_net::control_auth::ControlToken::new(&"a".repeat(43)).unwrap())
-            .unwrap();
+    let mut app = Attached::connect(&format!("127.0.0.1:{port}")).unwrap();
     let err = app.call("engine.commands", json!({})).unwrap_err();
     assert!(err.contains("failed"), "{err}");
     assert!(app.conn.is_none());
@@ -191,8 +177,7 @@ fn err_reply(msg: &str) -> Step {
 }
 
 fn attach(port: u16) -> Attached {
-    Attached::connect_with_token(&format!("127.0.0.1:{port}"), figcraft_collab_net::control_auth::ControlToken::new(&"a".repeat(43)).unwrap())
-        .unwrap()
+    Attached::connect(&format!("127.0.0.1:{port}")).unwrap()
 }
 
 fn requests(seen: &std::sync::atomic::AtomicUsize) -> usize {

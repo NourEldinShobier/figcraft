@@ -69,6 +69,13 @@ pub trait Backend {
     fn window_png(&mut self, window: u64) -> Result<Vec<u8>, String> {
         capture(self, json!({"window": window}))
     }
+
+    /// The folders files may be opened from and saved to (`agent_folders`): `{read_folder,
+    /// write_folder, confined}`. The default asks the app (`agent.folders`), which answers for the
+    /// folders this connection's requests are confined to.
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        self.call("agent.folders", json!({}))
+    }
 }
 
 /// A window capture, the PNG coming back as data (no file: an app confined to automation roots
@@ -101,10 +108,12 @@ pub fn decode_data(v: &Value) -> Result<Vec<u8>, String> {
 /// 256 MiB as base64 (192 MiB PNGs); anything longer is refused without reading the rest.
 const MAX_REPLY: usize = 512 * 1024 * 1024;
 
-/// A running FigCraft app, reached through its loopback control port (`figcraft --control PORT`).
+/// A running FigCraft app, reached through a loopback control port: the one `figcraft --control
+/// PORT` opened, where each request carries the app's control token ([`Attached::with_token`],
+/// checked on a connection's first request), or the agents channel of the open window
+/// ([`Attached::signed_in`]), where each connection signs in with the challenge handshake first.
 pub struct Attached {
     addr: String,
-    token: figcraft_collab_net::control_auth::ControlToken,
     conn: Option<(BufReader<TcpStream>, TcpStream)>,
     next_id: u64,
     /// [`MAX_REPLY`]; smaller in tests.
@@ -118,15 +127,28 @@ pub struct Attached {
     restarts: u64,
     /// The connection has carried no request yet.
     unused: bool,
+    /// The app's control token, sent with every request (a reconnect starts a new connection).
+    token: Option<String>,
+    /// The agents channel's token: each new connection proves it holds it without sending it.
+    challenge: Option<String>,
+    /// Where a restarted app's new token is read from ([`Attached::with_token_source`]).
+    token_source: Option<Box<dyn Fn() -> Option<String> + Send>>,
 }
 
 impl Attached {
     /// Use `token` from now on. A different one means the app restarted: count it.
-    fn adopt_token(&mut self, token: figcraft_collab_net::control_auth::ControlToken) {
-        if token.as_str() != self.token.as_str() {
+    fn adopt_token(&mut self, token: String) {
+        if self.token.as_ref().is_some_and(|old| *old != token) {
             self.restarts += 1;
         }
-        self.token = token;
+        self.token = Some(token);
+    }
+
+    /// Read the app's current control token from `source` before every new connection (the app
+    /// makes a new one at every start), so a restart is noticed and the new token sent.
+    pub fn with_token_source(mut self, source: impl Fn() -> Option<String> + Send + 'static) -> Self {
+        self.token_source = Some(Box::new(source));
+        self
     }
 
     /// How many times the app was found restarted since this connection was made.
@@ -136,34 +158,36 @@ impl Attached {
 
     /// Connect to `addr` (e.g. `127.0.0.1:7979`), failing fast when nothing is listening.
     pub fn connect(addr: &str) -> std::io::Result<Self> {
-        let port = addr
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("no port in {addr}")))?;
-        Self::connect_with_token(addr, figcraft_collab_net::control_auth::ControlToken::for_client(port)?)
-    }
-
-    /// Connect with an explicit validated token.
-    pub fn connect_with_token(addr: &str, token: figcraft_collab_net::control_auth::ControlToken) -> std::io::Result<Self> {
-        let mut r = Self {
-            addr: addr.to_string(),
-            token,
-            conn: None,
-            next_id: 1,
-            max_reply: MAX_REPLY,
-            timeout: None,
-            target: None,
-            restarts: 0,
-            unused: true,
-        };
+        let mut r = Self::unconnected(addr);
         r.reconnect()?;
         Ok(r)
     }
 
-    /// Connect to the window listening on the default control port (`figcraft` without `--control`).
-    pub fn default_app() -> std::io::Result<Self> {
-        Self::port(figcraft_collab_net::control_auth::DEFAULT_CONTROL_PORT)
+    fn unconnected(addr: &str) -> Self {
+        Self {
+            addr: addr.to_string(),
+            conn: None,
+            next_id: 1,
+            max_reply: MAX_REPLY,
+            timeout: None,
+            token: None,
+            challenge: None,
+            target: None,
+            restarts: 0,
+            unused: true,
+            token_source: None,
+        }
+    }
+
+    /// Connect to the open window's agents channel at `addr` and sign in with `token` (from the
+    /// token file its connection file names) by the challenge handshake: the window proves it holds
+    /// the token before anything derived from it is sent, and the token itself never crosses the
+    /// wire. Every reconnect signs in again.
+    pub fn signed_in(addr: &str, token: impl Into<String>) -> std::io::Result<Self> {
+        let mut r = Self::unconnected(addr);
+        r.challenge = Some(token.into());
+        r.reconnect()?;
+        Ok(r)
     }
 
     /// Ask the app to wait up to `timeout` for each request instead of its 60 s (it caps this; an
@@ -172,6 +196,12 @@ impl Attached {
         self.timeout = Some(timeout);
         self.reconnect()?;
         Ok(self)
+    }
+
+    /// Send `token`, the app's control token from the file it wrote, with every request.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
     }
 
     /// Connect to `127.0.0.1:port`.
@@ -202,12 +232,43 @@ impl Attached {
                     s.set_read_timeout(Some(self.timeout.unwrap_or(Duration::from_secs(60)).saturating_add(Duration::from_secs(30)))).ok();
                     let read = s.try_clone()?;
                     self.conn = Some((BufReader::new(read), s));
+                    if let Some(token) = self.challenge.clone() {
+                        return self.sign_in(&token).inspect_err(|_| self.conn = None);
+                    }
                     return Ok(());
                 }
                 Err(e) => last = e,
             }
         }
         Err(last)
+    }
+
+    /// The challenge handshake on a new connection (see [`Attached::signed_in`]).
+    fn sign_in(&mut self, token: &str) -> std::io::Result<()> {
+        use craft_automation::security::{AUTH_METHOD, CHALLENGE_METHOD, ProofRole, generate_nonce, handshake_proof, proof_matches};
+        let refused = |why: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why);
+        let ask = |r: &mut Self, method: &str, params: Value| -> std::io::Result<Value> {
+            let reply = r.roundtrip(&json!({"id": 0, "method": method, "params": params}).to_string())?;
+            serde_json::from_str(reply.trim())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad reply from the app: {e}")))
+        };
+        let nonce = generate_nonce().map_err(|e| refused(e.to_string()))?;
+        let challenge = ask(self, CHALLENGE_METHOD, json!({"clientNonce": nonce}))?;
+        let result = &challenge["result"];
+        let (server_nonce, server_proof) = (result["serverNonce"].as_str().unwrap_or(""), result["serverProof"].as_str().unwrap_or(""));
+        if challenge["ok"] != json!(true) || !proof_matches(token, ProofRole::Server, &nonce, server_nonce, server_proof) {
+            return Err(refused(format!(
+                "what listens at {} could not prove it is the FigCraft window that wrote the token file; nothing was sent",
+                self.addr
+            )));
+        }
+        let proof = handshake_proof(token, ProofRole::Client, &nonce, server_nonce).map_err(|e| refused(e.to_string()))?;
+        let signed = ask(self, AUTH_METHOD, json!({"proof": proof}))?;
+        if signed["ok"] != json!(true) {
+            let why = signed["error"].as_str().unwrap_or("no reason given");
+            return Err(refused(format!("the FigCraft window at {} refused the sign-in: {why}", self.addr)));
+        }
+        Ok(())
     }
 
     /// The app already closed this connection (it drops ones idle past its socket timeout), or
@@ -305,18 +366,12 @@ impl Attached {
         self.next_id += 1;
         if self.conn.is_none() || self.stale() {
             // The app makes a new token at every start: one that restarted needs the new one.
-            if let Some(token) = self
-                .addr
-                .rsplit(':')
-                .next()
-                .and_then(|p| p.parse::<u16>().ok())
-                .and_then(|p| figcraft_collab_net::control_auth::ControlToken::for_client(p).ok())
-            {
+            if let Some(token) = self.token_source.as_ref().and_then(|f| f()) {
                 self.adopt_token(token);
             }
+            let how = if self.challenge.is_some() { "" } else { "; start it with `figcraft --control PORT`" };
             self.reconnect().map_err(|e| {
-                let msg =
-                    format!("FigCraft app at {} is not reachable: {e} (request was not sent; start it with `figcraft --control PORT`)", self.addr);
+                let msg = format!("FigCraft app at {} is not reachable: {e} (request was not sent{how})", self.addr);
                 if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::PermissionDenied) {
                     AttachError::RefusedAtConnect(msg)
                 } else {
@@ -326,11 +381,25 @@ impl Attached {
         }
         let fresh = std::mem::replace(&mut self.unused, false);
         // Built after the token was refreshed: a restarted app refuses the old one.
-        let mut line = json!({"id": id, "method": method, "params": params, "token": self.token.as_str()});
-        if let (Some(t), Some(fields)) = (self.timeout, line.as_object_mut()) {
-            fields.insert("timeoutMs".into(), json!(u64::try_from(t.as_millis()).unwrap_or(u64::MAX)));
+        let mut line = json!({"id": id, "method": method, "params": params});
+        if let Some(fields) = line.as_object_mut() {
+            if let Some(t) = self.timeout {
+                fields.insert("timeoutMs".into(), json!(u64::try_from(t.as_millis()).unwrap_or(u64::MAX)));
+            }
+            if let Some(token) = &self.token {
+                fields.insert("token".into(), json!(token));
+            }
         }
         let line = line.to_string();
+        // The agents channel takes requests up to its limit; a longer one would only be refused.
+        let limit = craft_automation::security::MAX_REQUEST_BYTES;
+        if self.challenge.is_some() && line.len() >= limit {
+            return Err(AttachError::App(format!(
+                "the request is {} bytes, more than the {} the open FigCraft window takes from agents (request was not sent): send less at a time, or put large images in a file in the agent folder and open it",
+                line.len(),
+                limit
+            )));
+        }
         // A lost reply does not mean the app failed to apply the request.
         let reply = self.roundtrip(&line).map_err(|e| {
             self.conn = None;
@@ -402,6 +471,9 @@ impl Backend for Attached {
     }
 
     fn describe(&self) -> String {
+        if self.challenge.is_some() {
+            return format!("the open FigCraft window at {}", self.addr);
+        }
         format!("attached to the FigCraft app at {}", self.addr)
     }
 }

@@ -33,14 +33,14 @@ fn a_width_typed_on_a_locked_node_scales_the_height_once() {
     let mut s = Session::new();
     let r = rect(&mut s, None, 60.0, 30.0);
     set(&mut s, r, json!({"constrainProportions": true}));
-    assert_eq!(s.doc().unwrap().node(r).unwrap().aspect_ratio, Some(2.0));
+    assert_eq!(s.doc().unwrap().node(r).unwrap().stored_aspect_ratio(), Some(2.0));
     set(&mut s, r, json!({"width": 120}));
     assert_eq!(size(&s, r), (120.0, 60.0));
     set(&mut s, r, json!({"height": 15}));
     assert_eq!(size(&s, r), (30.0, 15.0));
     // Unlocking forgets the ratio and frees the sides.
     set(&mut s, r, json!({"constrainProportions": false}));
-    assert_eq!(s.doc().unwrap().node(r).unwrap().aspect_ratio, None);
+    assert_eq!(s.doc().unwrap().node(r).unwrap().stored_aspect_ratio(), None);
     set(&mut s, r, json!({"width": 90}));
     assert_eq!(size(&s, r), (90.0, 15.0));
 }

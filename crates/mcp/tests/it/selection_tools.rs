@@ -181,7 +181,7 @@ fn where_lists_exactly_the_node_find_filters_and_the_docs_name_the_new_tools() {
         "| `get_selection {}` |",
         "| `diagnostics {}` |",
         r"| `select {ids \| where}` |",
-        r"| `set_properties {ids \| where, props, quiet?, documents?}` |",
+        r"| `set_properties {ids \| where, props, quiet?, fields?, outline?, documents?}` |",
     ] {
         assert!(docs.contains(row), "docs/mcp.md has no row {row}");
     }

@@ -1,8 +1,6 @@
 use super::import_ids::Renames;
-use crate::doc_state::Loading;
-
 use super::load::{
-    ext, file_stem, import_summary, load_path, load_path_staged, load_with, load_with_staged, read, rest_images, sibling_variables, variables_param,
+    ext, file_stem, import_summary, load_path, load_path_with_budget, load_with, read, rest_images, sibling_variables, variables_param,
 };
 use super::*;
 
@@ -45,7 +43,7 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
             s.prefs.recent_files.retain(|r| *r != path);
             return Err(bad(CMD, format!("{path} no longer exists")));
         }
-        return open(s, &json!({"path": path}));
+        return open(s, &json!({"path": path, "higherFigLimits": boolean(p, "higherFigLimits").unwrap_or(false)}));
     }
     let files: Vec<Value> = s
         .prefs
@@ -60,112 +58,54 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"files": files}))
 }
 
-/// A file decoded ahead of `file.open` (on a worker thread, so the window stays responsive while a
-/// large file imports). Put in [`Session::preloaded`]; the next `file.open` for the same path (or
-/// `data` and `name`) uses it instead of reading the file, once. The result, errors included, is
-/// what `file.open` would have produced.
-pub struct Preloaded {
-    key: String,
-    result: Result<(figcraft_format::Loaded, bool, Option<crate::library::Stamp>)>,
-    /// Set when `result` holds only the first page of a large `.fig` file: the whole file arrives
-    /// here later (see [`preload_staged`]).
-    later: Option<std::sync::mpsc::Receiver<Preloaded>>,
-}
-
-fn data_key(name: &str) -> String {
-    format!("data:{name}")
-}
-
-/// Decode the file `file.open` would open for `p` (`path`, or `data` and `name`) with no session,
-/// so it can run on any thread. `None` when `p` names no file to decode (the command reports why).
-pub fn preload(p: &Value) -> Option<Preloaded> {
-    let mut whole = None;
-    preload_staged(p, figcraft_format::fig::PageFirst::OFF, &mut |r| whole = r)?;
-    whole
-}
-
-/// [`preload`] that may deliver the file in two steps, so the caller can show the first page of a
-/// large `.fig` file (as far as `page_first` allows) early. `deliver` is called
-/// once with the result, or with the first page alone: that [`Preloaded`] opens the file as a tab
-/// that is still loading, and [`Session::poll_loading`] later swaps in the whole file, which this
-/// function sends through the channel the first one carries. `None` when `p` names no file.
-pub fn preload_staged(p: &Value, page_first: figcraft_format::fig::PageFirst, deliver: &mut dyn FnMut(Option<Preloaded>)) -> Option<()> {
-    let variables = variables_param("file.open", p).ok()?;
-    let (key, on_disk, bytes_path) = if let Some(path) = string(p, "path") {
-        // Stamped before reading: a change made during the read makes the next save refuse.
-        (format!("path:{path}"), crate::library::stat(&path).ok(), Some(path))
-    } else {
-        (data_key(&string(p, "name")?), None, None)
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut rx = Some(rx);
-    let mut early = |l: figcraft_format::Loaded| {
-        deliver(Some(Preloaded { key: key.clone(), result: Ok((l, true, on_disk.clone())), later: rx.take() }));
-    };
-    let result = match &bytes_path {
-        Some(path) => load_path_staged(path, variables.as_ref(), page_first, &mut early),
-        None => {
-            let (data, name) = (string(p, "data")?, string(p, "name")?);
-            let data = data.split_once(',').map_or(data.as_str(), |(_, b)| b);
-            base64::engine::general_purpose::STANDARD
-                .decode(data.trim())
-                .map_err(|e| bad("file.open", e.to_string()))
-                .and_then(|bytes| load_with_staged(&bytes, &name, variables.as_ref(), &figcraft_format::rest::no_images, page_first, &mut early))
-        }
-    };
-    let whole = Preloaded { key, result: result.map(|(l, rest)| (l, rest, on_disk)), later: None };
-    // The first page went out: the rest follows it.
-    if rx.is_none() {
-        let _ = tx.send(whole);
-    } else {
-        deliver(Some(whole));
-    }
-    Some(())
-}
-
 pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
-    let variables = variables_param("file.open", p)?;
-    // Consumed by this call, used or not.
-    let pre = s.preloaded.take();
+    let variables = variables_param("file.open", p, false)?;
     // false: the tab the person is looking at stays the active one. Without `activate`, a person's
     // call switches to the file and an AI agent's call leaves the tab in front alone.
     let activate = boolean(p, "activate").unwrap_or(!s.is_agent_call());
     if string(p, "path").is_none()
         && let Some(d) = string(p, "data")
     {
-        let name = req_string("file.open", p, "name")?;
-        let mut pre = pre.filter(|x| x.key == data_key(&name));
-        let later = pre.as_mut().and_then(|x| x.later.take());
-        return open_data(s, &d, &name, variables.as_ref(), pre.map(|x| x.result), later, activate);
+        return open_data(s, &d, p, variables.as_ref(), activate);
     }
     let path = req_string("file.open", p, "path")?;
-    // Already open: switch to it, and say when the file changed on disk since this tab read or
-    // saved it (`stale`), or read it again (`reload`).
-    if let Some(i) = s.docs.iter().position(|d| d.path.as_deref() == Some(path.as_str())) {
+    crate::file_access::allow(&path, crate::file_access::Access::Read)?;
+    // Already open (also through a path alias): switch to it, and say when the file changed on
+    // disk since this tab read or saved it (`stale`), or read it again (`reload`).
+    if let Some(i) = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
         let previous = s.ds().ok().map(|d| d.uid);
         // The checks and `revert` work on the active tab: it is this one while they run.
         s.active = i;
-        let out = reopen(s, p, &path, i);
-        if !activate && let Some(back) = previous.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
-            s.active = back;
+        remember(s, &path);
+        let id = s.ds()?.uid;
+        let back = |s: &mut Session| {
+            if !activate && let Some(b) = previous.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
+                s.active = b;
+            }
+        };
+        let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
+        if !boolean(p, "reload").unwrap_or(false) {
+            back(s);
+            return Ok(if stale { json!({"index": i, "id": id, "stale": true}) } else { json!({"index": i, "id": id}) });
         }
-        return out;
+        if s.ds()?.is_dirty() {
+            return Err(EngineError::Disabled(
+                "file.open".into(),
+                "the open copy has unsaved changes: save them, or Revert to saved to drop them".into(),
+            ));
+        }
+        if s.live().doc_uid.is_some() {
+            return Err(EngineError::Disabled("file.open".into(), "leave the live session before reading the file again".into()));
+        }
+        revert(s)?;
+        // Reading it again makes a new document: the id is the one it has now.
+        let id = s.ds()?.uid;
+        back(s);
+        return Ok(json!({"index": i, "id": id, "reloaded": true}));
     }
-    let mut later = None;
-    let (loaded, rest, on_disk) = match pre.filter(|x| x.key == format!("path:{path}")) {
-        Some(mut pre) => {
-            later = pre.later.take();
-            // The read happened elsewhere: the roots an automation caller is confined to still apply.
-            crate::file_access::allow(&path, crate::file_access::Access::Read)?;
-            pre.result?
-        }
-        None => {
-            // Stamped before reading: a change made during the read makes the next save refuse.
-            let on_disk = crate::library::stat(&path).ok();
-            let (loaded, rest) = load_path(&path, variables.as_ref())?;
-            (loaded, rest, on_disk)
-        }
-    };
+    // Stamped before reading: a change made during the read makes the next save refuse.
+    let on_disk = crate::library::stat(&path).ok();
+    let (loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
     remember(s, &path);
     let native = !rest && matches!(ext(&path).as_str(), "figcraft" | "json");
     let warnings = rest || matches!(ext(&path).as_str(), "svg" | "penpot");
@@ -182,40 +122,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         .with_versions(loaded.versions)
         .with_branches(loaded.branches)
         .with_images_left_in_file(&path, images_left_out);
-    ds.set_on_disk(on_disk.filter(|_| native));
-    let loading = later.is_some();
-    ds.loading = later.map(Loading::new);
+    ds.on_disk = on_disk.filter(|_| native);
     let mut out = push_tab(s, ds, activate);
     out["summary"] = summary;
-    if loading {
-        // The notes and counts are those of the whole file, which comes later ([`Session::poll_loading`]).
-        out["loading"] = json!(true);
-    } else {
-        out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
+    out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
+    if retryable {
+        out["retryWithHigherFigLimits"] = json!(true);
     }
     Ok(out)
-}
-
-/// `file.open` for a file that is open in tab `i` (the active tab): `stale`, or read it again.
-fn reopen(s: &mut Session, p: &Value, path: &str, i: usize) -> Result<Value> {
-    remember(s, path);
-    let id = s.ds()?.uid;
-    let stale = s.ds()?.changed_on_disk();
-    if !boolean(p, "reload").unwrap_or(false) {
-        return Ok(if stale { json!({"index": i, "id": id, "stale": true}) } else { json!({"index": i, "id": id}) });
-    }
-    if s.ds()?.is_dirty() {
-        return Err(EngineError::Disabled(
-            "file.open".into(),
-            "the open copy has unsaved changes: save them, or Revert to saved to drop them".into(),
-        ));
-    }
-    if s.live().doc_uid.is_some() {
-        return Err(EngineError::Disabled("file.open".into(), "leave the live session before reading the file again".into()));
-    }
-    revert(s)?;
-    // The reloaded tab is a new document: it has a new id.
-    Ok(json!({"index": i, "id": s.ds()?.uid, "reloaded": true}))
 }
 
 /// Add `ds` as the last tab; it becomes the active one unless `activate` is false and another tab
@@ -227,28 +141,155 @@ fn push_tab(s: &mut Session, ds: DocState, activate: bool) -> Value {
     let index = s.docs.len() - 1;
     if activate || first {
         s.active = index;
+        s.restore_view();
     }
     json!({"index": index, "id": id})
+}
+
+/// An external replacement that could not be loaded. A new stamp or a successful refresh clears
+/// it; the desktop schedules `retry_at` even when the file's stamp stays unchanged.
+#[derive(Clone, Debug)]
+pub struct RefreshFailure {
+    /// The failed destination; a changed Save as path starts a separate failure.
+    pub path: String,
+    /// The replacement that failed, distinct from the document's saved baseline; none when the
+    /// file itself couldn't be read (missing, moved or access denied).
+    pub stamp: Option<crate::file_access::Stamp>,
+    /// What to report once for this file and replacement, while logging each failed attempt.
+    pub message: String,
+    /// Monotonic deadline for the next automatic attempt; explicit refresh bypasses it.
+    pub retry_at: web_time::Instant,
+}
+
+/// External saves are a new saved baseline, never an edit or the end of a preview. Prepare all
+/// replacements before touching tabs, preserve local work, and bound automatic failure retries.
+pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
+    let automatic = p.get("automatic").and_then(Value::as_bool) == Some(true);
+    let now = web_time::Instant::now();
+    let retry_at = now.checked_add(std::time::Duration::from_secs(30)).unwrap_or(now);
+    let mut refreshed = Vec::new();
+    let mut errors = Vec::new();
+    let mut replacements = Vec::new();
+    let mut failures = Vec::new();
+    for i in 0..s.docs.len() {
+        let Some(ds) = s.docs.get(i) else { continue };
+        let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
+            failures.push((i, None));
+            continue;
+        };
+        let stamp = match crate::library::stat(path) {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                // Keep a retryable failure: the user hears of it once, and recovery is noticed.
+                let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.is_none());
+                if automatic && previous.is_some_and(|f| f.retry_at > now) {
+                    continue;
+                }
+                let message = format!("{} couldn't be refreshed: {e}", file_stem(path));
+                errors.push(message.clone());
+                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp: None, message, retry_at })));
+                continue;
+            }
+        };
+        if stamp == *was {
+            failures.push((i, None));
+            continue;
+        }
+        let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
+        if ds.branch_of.is_some()
+            || ds.interaction.is_some()
+            || ds.text_edit.is_some()
+            || ds.text_preview.is_some()
+            || ds.preview.is_some()
+            || s.live_of(ds.uid).doc_uid.is_some()
+            || s.docs.iter().any(|b| b.branch_of.as_ref().is_some_and(|(uid, _)| *uid == ds.uid))
+            // Undo/normalisation can copy the saved document without changing its contents.
+            || (ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc))
+        {
+            // Keep the warning's identity while busy, but never leave an expired deadline that
+            // would make the desktop spin. Finishing the edit also triggers another check.
+            let held = previous.cloned().map(|mut failure| {
+                if failure.retry_at <= now {
+                    failure.retry_at = retry_at;
+                }
+                failure
+            });
+            failures.push((i, held));
+            continue;
+        }
+        if automatic && previous.is_some_and(|f| f.retry_at > now) {
+            continue;
+        }
+        let loaded = match load_path(path, None).and_then(|(loaded, rest)| {
+            if !rest && loaded.issues.is_empty() && loaded.images_past_budget == 0 {
+                Ok(loaded)
+            } else {
+                // An incomplete or damaged replacement must never become the saved baseline.
+                Err(EngineError::Other(format!("{} couldn't be refreshed: the replacement file is incomplete or damaged", file_stem(path))))
+            }
+        }) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                let message = e.to_string();
+                errors.push(message.clone());
+                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp: Some(stamp), message, retry_at })));
+                continue;
+            }
+        };
+        // A writer still replacing this file: retry on the next notification.
+        if crate::library::stat(path).ok().as_ref() != Some(&stamp) {
+            failures.push((i, None));
+            continue;
+        }
+        let mut replacement = DocState::new(loaded.doc, Some(path.clone())).with_versions(loaded.versions).with_branches(loaded.branches);
+        replacement.uid = ds.uid;
+        replacement.revision = ds.revision.wrapping_add(1);
+        replacement.view = ds.view.clone();
+        replacement.view_from_prefs = ds.view_from_prefs;
+        replacement.page_views = ds.page_views.clone();
+        replacement.fit_when_sized = ds.fit_when_sized;
+        if replacement.doc.pages.contains(&ds.page) {
+            replacement.page = ds.page;
+        }
+        replacement.selection = ds.selection.clone();
+        replacement.clean_selection();
+        replacement.on_disk = Some(stamp);
+        refreshed.push(ds.uid);
+        replacements.push((i, replacement));
+    }
+    // Parsing and settlement of every replacement happen before changing any tab, so the panic
+    // guard can leave the session untouched even when a later file fails unexpectedly.
+    for (i, failure) in failures {
+        if let Some(slot) = s.docs.get_mut(i) {
+            slot.refresh_failure = failure;
+        }
+    }
+    for (i, replacement) in replacements {
+        if let Some(slot) = s.docs.get_mut(i) {
+            *slot = replacement;
+        }
+    }
+    Ok(json!({"refreshed": refreshed, "errors": errors}))
 }
 
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
 pub(super) fn revert(s: &mut Session) -> Result<()> {
     let path = s.ds()?.path.clone().ok_or_else(|| EngineError::Disabled("file.revert".into(), "the file was never saved".into()))?;
+    super::cancel_saves(s, s.ds()?.uid);
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
     let (loaded, _) = load_path(&path, None)?;
     let i = s.active;
     let uid = s.ds()?.uid;
     if let Some(slot) = s.docs.get_mut(i) {
-        // Reloading keeps what the user is looking at: the zoom, the scroll position and the View toggles.
-        let (view, view_from_prefs) = (slot.view.clone(), slot.view_from_prefs);
+        // Reading the file again keeps the zoom and scroll position the person has.
+        let view = slot.view.clone();
         *slot = DocState::new(loaded.doc, Some(path.clone()))
             .with_versions(loaded.versions)
             .with_branches(loaded.branches)
             .with_images_left_in_file(&path, loaded.images_past_budget);
+        slot.on_disk = on_disk;
         slot.view = view;
-        slot.view_from_prefs = view_from_prefs;
-        slot.set_on_disk(on_disk);
     }
     // Edits on its branch tabs are reverted too.
     crate::branches::close_tabs(s, uid, None);
@@ -257,94 +298,27 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
 
 /// [`open`] for a file given as base64 `data` (a file dropped without a path on disk): `name` tells
 /// the format. It opens as a new document with no path, so the first save asks where to put it.
-fn open_data(
-    s: &mut Session,
-    data: &str,
-    name: &str,
-    variables: Option<&Value>,
-    pre: Option<Result<(figcraft_format::Loaded, bool, Option<crate::library::Stamp>)>>,
-    later: Option<std::sync::mpsc::Receiver<Preloaded>>,
-    activate: bool,
-) -> Result<Value> {
-    let (loaded, rest) = match pre {
-        Some(pre) => pre.map(|(l, rest, _)| (l, rest))?,
-        None => decode_data(data, name, variables)?,
-    };
-    let warnings = rest || matches!(ext(name).as_str(), "svg" | "penpot");
+fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>, activate: bool) -> Result<Value> {
+    let name = req_string("file.open", p, "name")?;
+    let data = data.split_once(',').map_or(data, |(_, b)| b);
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
+    let (loaded, rest, retryable) =
+        load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
+    let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
-    let loading = later.is_some();
-    let mut ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
-    ds.loading = later.map(Loading::new);
+    let ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
     let mut out = push_tab(s, ds, activate);
     out["summary"] = summary;
-    if loading {
-        out["loading"] = json!(true);
-    } else {
-        out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
+    out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
+    if retryable {
+        out["retryWithHigherFigLimits"] = json!(true);
     }
     Ok(out)
 }
 
-/// A tab opened page-first that has its whole file now (or lost it).
-pub struct LoadingDone {
-    /// The tab's `uid`.
-    pub uid: u64,
-    /// What `file.open` would have answered for the whole file (`index`, `summary`, `warnings` or
-    /// `repairs`), or why it failed: the tab is closed then.
-    pub result: std::result::Result<Value, String>,
-}
-
-impl Session {
-    /// Whether a tab shows the first page of a file whose other pages are still being built.
-    pub fn is_loading(&self) -> bool {
-        self.docs.iter().any(|d| d.loading.is_some())
-    }
-
-    /// Swaps in the whole document of each tab opened page-first whose file has arrived: the tab
-    /// keeps its identity, view and page; selection restarts. A file that failed to load closes its
-    /// tab and leaves a message. Call it every frame while [`Session::is_loading`].
-    pub fn poll_loading(&mut self) -> Vec<LoadingDone> {
-        let mut done = Vec::new();
-        let waiting: Vec<(u64, crate::doc_state::Loading)> = self.docs.iter().filter_map(|d| Some((d.uid, d.loading.clone()?))).collect();
-        for (uid, loading) in waiting {
-            let Some(arrived) = loading.poll() else { continue };
-            let outcome = match arrived {
-                Ok(pre) => pre.result.map_err(|e| e.to_string()),
-                Err(()) => Err("the file stopped loading before its other pages were ready".to_string()),
-            };
-            let Some(i) = self.docs.iter().position(|d| d.uid == uid) else { continue };
-            match outcome {
-                Ok((loaded, rest, _)) => {
-                    let summary = import_summary(&loaded.doc);
-                    let issues = json!(loaded.issues);
-                    self.docs[i].finish_loading(loaded);
-                    let mut result = json!({"index": i, "id": uid, "summary": summary});
-                    result[if rest { "warnings" } else { "repairs" }] = issues;
-                    done.push(LoadingDone { uid, result: Ok(result) });
-                }
-                Err(why) => {
-                    let active_uid = self.docs.get(self.active).map(|d| d.uid);
-                    self.remove_tabs(|d| d.uid == uid);
-                    self.active =
-                        active_uid.and_then(|a| self.docs.iter().position(|d| d.uid == a)).unwrap_or(i.min(self.docs.len().saturating_sub(1)));
-                    self.message = Some(why.clone());
-                    done.push(LoadingDone { uid, result: Err(why) });
-                }
-            }
-        }
-        done
-    }
-}
-
-fn decode_data(data: &str, name: &str, variables: Option<&Value>) -> Result<(figcraft_format::Loaded, bool)> {
-    let data = data.split_once(',').map_or(data, |(_, b)| b);
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
-    load_with(&bytes, name, variables, &figcraft_format::rest::no_images)
-}
-
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = string(p, "path");
-    let variables = variables_param("file.import", p)?;
+    let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
         (read(path)?, path.clone())
     } else if let Some(d) = string(p, "data") {
@@ -379,14 +353,15 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(out)
         }
-        "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" => {
+        "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd" => {
             let resolver = path.as_deref().map(rest_images);
             let images: figcraft_format::rest::ImageResolver = match &resolver {
                 Some(r) => r,
                 None => &figcraft_format::rest::no_images,
             };
             let sibling = if variables.is_none() { path.as_deref().and_then(sibling_variables) } else { None };
-            let (other, rest) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images)?;
+            let higher = boolean(p, "higherFigLimits").unwrap_or(false);
+            let (other, rest, retryable) = load_with(&bytes, &name, variables.as_ref().or(sibling.as_ref()), images, higher)?;
             let summary = import_summary(&other.doc);
             let pages = append_pages(s.doc_mut()?, &other.doc)?;
             if !other.issues.is_empty() {
@@ -398,6 +373,9 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             let mut out = json!({"pages": pages, "summary": summary});
             if rest || !other.issues.is_empty() {
                 out["warnings"] = json!(other.issues);
+            }
+            if retryable {
+                out["retryWithHigherFigLimits"] = json!(true);
             }
             Ok(out)
         }

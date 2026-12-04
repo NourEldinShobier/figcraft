@@ -51,6 +51,8 @@ fn tools_list_is_complete_and_schemas_are_objects() {
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
+    let export = tools.iter().find(|t| t["name"] == "export").unwrap();
+    assert_eq!(export["annotations"]["readOnlyHint"], false);
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
         assert!(t["description"].as_str().unwrap().len() > 40, "{} needs a real description", t["name"]);
@@ -230,12 +232,14 @@ fn prompts_list_and_get() {
             "mobile_screen",
             "design_system",
             "landing_page",
+            "design_review",
             "prototype_flow",
             "fix_comments",
             "watch_comments",
             "apply_everywhere",
             "create_design_system_rules",
-            "design_to_code"
+            "design_to_code",
+            "implement_design"
         ]
     );
     let r = c.rpc("prompts/get", json!({"name": "mobile_screen", "arguments": {"screen": "login"}}));
@@ -244,6 +248,9 @@ fn prompts_list_and_get() {
     assert_eq!(c.rpc("prompts/get", json!({"name": "mobile_screen"}))["error"]["code"], -32602);
     assert_eq!(c.rpc("prompts/get", json!({"name": "nope"}))["error"]["code"], -32602);
     assert_eq!(c.rpc("prompts/get", json!({"name": "landing_page", "arguments": {"product": ["x"]}}))["error"]["code"], -32602);
+    let r = c.rpc("prompts/get", json!({"name": "design_review", "arguments": {"target": "document"}}));
+    let text = r["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(text.contains("design.audit") && text.contains("\"document\"") && !text.contains("{target}"), "{text}");
     let r = c.rpc("prompts/get", json!({"name": "prototype_flow"}));
     assert!(r["result"]["messages"][0]["content"]["text"].as_str().unwrap().contains("Home, Details, Checkout"));
     let r = c.rpc("prompts/get", json!({"name": "fix_comments", "arguments": {"auto_resolve": "no", "author": "Ada"}}));
@@ -308,6 +315,15 @@ fn list_commands_filters() {
     let some = some.as_str().unwrap();
     assert!(some.contains("align.left") && !some.contains("file.save"));
     assert!(c.ok("list_commands", json!({"filter": "zzzzzz"})).as_str().unwrap().contains("no command"));
+    // Brief (#2534): every command, a fraction of the size; the filter skips parameter docs.
+    let brief = c.ok("list_commands", json!({"brief": true}));
+    let brief = brief.as_str().unwrap();
+    assert_eq!(brief.lines().count(), all.lines().count(), "the same commands");
+    assert!(brief.len() * 2 < all.len(), "much smaller: {} vs {}", brief.len(), all.len());
+    let by_params = c.ok("list_commands", json!({"filter": "rootFontSize"}));
+    assert!(by_params.as_str().unwrap().contains("inspect.code"), "a full listing matches parameter docs");
+    assert!(c.ok("list_commands", json!({"filter": "rootFontSize", "brief": true})).as_str().unwrap().contains("no command"));
+    assert!(c.err("list_commands", json!({"brief": "yes"})).contains("brief"));
 }
 
 #[test]
@@ -391,4 +407,27 @@ fn create_node_x_y_offset_a_vector_path_by_its_own_box_as_documented() {
     let x_doc = tool["inputSchema"]["properties"]["x"]["description"].as_str().unwrap();
     assert!(x_doc.contains("path") && x_doc.contains("x + 30"), "{x_doc}");
     assert!(tool["inputSchema"]["properties"]["path"]["description"].as_str().unwrap().contains("offset by its own box"));
+}
+
+/// Tool results and resources are compact JSON: indentation is whitespace the agent pays for in
+/// every result, more than half of a layer tree's text.
+#[test]
+fn json_results_are_sent_without_indentation() {
+    let mut c = Client::new();
+    let frame = c.create(json!({"type": "frame"}));
+    c.create(json!({"type": "rectangle", "parent": frame}));
+    let compact = |text: &str| serde_json::to_string(&serde_json::from_str::<Value>(text).expect("JSON")).unwrap();
+    for (tool, args) in [("inspect_document", json!({})), ("get_node", json!({"id": frame, "depth": 1}))] {
+        let r = c.call(tool, args);
+        let text = r["content"][0]["text"].as_str().expect("a text block");
+        // The `rev` stamp goes in front of the result's own keys, which `compact` would sort.
+        let body = match text.strip_prefix("{\"rev\":") {
+            Some(rest) => format!("{{{}", rest.split_once(',').map_or("}", |(_, tail)| tail)),
+            None => text.to_string(),
+        };
+        assert_eq!(body, compact(&body), "{tool} sends its JSON without indentation");
+    }
+    let r = c.rpc("resources/read", json!({"uri": "figcraft://document"}));
+    let text = r["result"]["contents"][0]["text"].as_str().expect("a text resource");
+    assert_eq!(text, compact(text), "resources send their JSON without indentation");
 }

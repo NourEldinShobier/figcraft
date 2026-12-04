@@ -3,6 +3,7 @@
 pub mod a11y;
 pub mod a11yaudit;
 pub mod adjust;
+pub mod animation;
 pub mod arrange;
 pub mod assertion;
 pub mod boardread;
@@ -140,8 +141,11 @@ fn registry() -> &'static Registry {
         list.extend(docstatus::specs());
         list.extend(page::specs());
         list.extend(view::specs());
+        list.extend(crate::keymap::specs());
         list.extend(text::specs());
         list.extend(crate::fonts::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        list.extend(crate::icons::specs());
         list.extend(styles::specs());
         list.extend(image::specs());
         list.extend(variables::specs());
@@ -153,6 +157,7 @@ fn registry() -> &'static Registry {
         list.extend(library::specs());
         list.extend(proto::specs());
         list.extend(proto_actions::specs());
+        list.extend(animation::specs());
         list.extend(comment::specs());
         list.extend(history::specs());
         list.extend(layername::specs());
@@ -163,6 +168,9 @@ fn registry() -> &'static Registry {
         list.extend(crate::design_read::specs());
         list.extend(crate::dev::lint_icons::specs());
         list.extend(crate::design_context::specs());
+        list.extend(crate::asset_handoff::specs());
+        list.extend(crate::responsive::specs());
+        list.extend(crate::visual_compare::specs());
         list.extend(crate::component_codegen::specs());
         list.extend(crate::playground::specs());
         list.extend(crate::code_connect::specs());
@@ -170,6 +178,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::dev_resources::specs());
         list.extend(crate::dev_measurements::specs());
         list.extend(crate::distance::specs());
+        list.extend(crate::design::specs());
         list.extend(crate::collab::specs());
         list.extend(crate::branches::specs());
         list.extend(crate::plugins::specs());
@@ -179,6 +188,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::online::specs());
         list.extend(crate::invite_links::specs());
         list.extend(crate::templates::specs());
+        list.extend(crate::restore::specs());
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
         list.extend(crate::board::specs());

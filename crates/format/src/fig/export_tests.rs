@@ -268,7 +268,7 @@ impl Gen {
                     };
                     let hug = (self.r.chance(30), self.r.chance(30));
                     let n = self.doc.node_mut(id).unwrap();
-                    n.layout = Some(Box::new(l));
+                    n.layout = Some(l);
                     n.clip = self.r.chance(50);
                     if hug.0 {
                         n.child_layout.sizing_h = Sizing::Hug;
@@ -331,10 +331,10 @@ impl Gen {
                 id
             }
             8 => {
-                let id = self.node(parent, NodeKind::Vector { network: VectorNetwork::default() }, "Vector");
+                let id = self.node(parent, NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector");
                 let n = self.doc.node_mut(id).unwrap();
                 let net = network(&mut self.r, n.width, n.height);
-                n.kind = NodeKind::Vector { network: net };
+                n.kind = NodeKind::Vector { network: net.into() };
                 if self.r.chance(40) {
                     (n.stroke.cap_start, n.stroke.cap_end) = (StrokeCap::None, StrokeCap::LineArrow);
                 }
@@ -342,7 +342,7 @@ impl Gen {
             }
             9 => {
                 let td = text_data(&mut self.r);
-                self.node(parent, NodeKind::Text(Box::new(td)), "Text")
+                self.node(parent, NodeKind::Text(td.into()), "Text")
             }
             10 if on_page => {
                 let id = self.doc.alloc_id();
@@ -412,7 +412,7 @@ impl Gen {
     fn components(&mut self, page: NodeId) {
         let comp = self.node(page, NodeKind::Component { description: "A button".into(), props: BTreeMap::new(), prop_order: Vec::new() }, "Button");
         let icon = self.node(comp, NodeKind::Rectangle, "Icon");
-        let label = self.node(comp, NodeKind::Text(Box::new(TextData::new("Label"))), "Label");
+        let label = self.node(comp, NodeKind::Text(TextData::new("Label").into()), "Label");
         {
             let n = self.doc.node_mut(comp).unwrap();
             if let NodeKind::Component { props, .. } = &mut n.kind {
@@ -451,8 +451,7 @@ impl Gen {
         // the nested button.
         let card = self.node(page, NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }, "Card");
         // A grid whose second cell holds the nested button.
-        self.doc.node_mut(card).unwrap().layout =
-            Some(Box::new(AutoLayout { mode: LayoutMode::Grid, grid_columns: 2, grid_rows: 1, ..AutoLayout::default() }));
+        self.doc.node_mut(card).unwrap().layout = Some(AutoLayout { mode: LayoutMode::Grid, grid_columns: 2, grid_rows: 1, ..AutoLayout::default() });
         let nested = self.instance(comp, card, BTreeMap::new());
         self.doc.node_mut(nested).unwrap().child_layout.grid_column = Some(1);
         let outer = self.instance(card, page, BTreeMap::new());
@@ -558,7 +557,7 @@ impl Gen {
 
 /// A random document: one or two pages of random layers, components and instances, flows and
 /// interactions.
-fn generate(seed: u64) -> Document {
+pub(super) fn generate(seed: u64) -> Document {
     let mut doc = Document::new(format!("Generated {seed}"));
     let (image, _, _) = crate::add_image(&mut doc, super::tests::png()).unwrap();
     let mut g = Gen { r: Lcg(seed.wrapping_mul(0x9E37_79B9).wrapping_add(17)), doc, image, frames: Vec::new(), layers: Vec::new() };
@@ -601,8 +600,10 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
     n.constrain_proportions = false;
     // A text's resize mode is its sizing (the editor keeps them together; generated documents
     // don't): auto width hugs both axes, auto height its height.
-    if let NodeKind::Text(t) = &n.kind {
-        let cl = &mut *n.child_layout;
+    if let NodeKind::Text(t) = &mut n.kind {
+        // The size an opened file keeps for auto-size text is the layer's size, compared as that.
+        t.saved_size = None;
+        let cl = &mut n.child_layout;
         let hug = |s: &mut Sizing| *s = if *s == Sizing::Fixed { Sizing::Hug } else { *s };
         match t.auto_resize {
             TextAutoResize::WidthAndHeight => [&mut cl.sizing_h, &mut cl.sizing_v].into_iter().for_each(hug),
@@ -820,7 +821,7 @@ fn a_boolean_groups_corner_radius_round_trips() {
     doc.create(g, NodeKind::Rectangle, "A", 0.0, 0.0, 200.0, 100.0).unwrap();
     doc.create(g, NodeKind::Rectangle, "B", 150.0, 0.0, 100.0, 200.0).unwrap();
     doc.fit_to_children(g).unwrap();
-    doc.get_mut(g).unwrap().corners = Corners { radii: [20.0; 4], smoothing: 0.6 };
+    doc.get_mut(g).unwrap().corners = Corners { radii: [20.0; 4], smoothing: 0.6, ..Corners::default() };
     let (back, _) = round_trip(&doc, "boolean radius");
     let n = back.nodes().find(|n| matches!(n.kind, NodeKind::BooleanOp { .. })).unwrap();
     assert!(n.corners.radii.iter().all(|r| (r - 20.0).abs() < 1e-4), "{:?}", n.corners);
@@ -856,10 +857,10 @@ fn vector_region_paints_round_trip() {
     let gradient = Paint::gradient(Gradient::default_for(GradientKind::Linear, Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
     two.regions[0].fills = Some(vec![half, gradient]);
     two.regions[1].fills = Some(Vec::new());
-    let id = doc.create(page, NodeKind::Vector { network: two }, "Painted", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: two.into() }, "Painted", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let inherit = VectorNetwork::from_points(&square, true);
-    let id2 = doc.create(page, NodeKind::Vector { network: inherit }, "Inherits", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id2 = doc.create(page, NodeKind::Vector { network: inherit.into() }, "Inherits", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id2).unwrap().fills = vec![Paint::solid(Color::BLACK)];
 
     let (back, warnings) = round_trip(&doc, "region paints");
@@ -957,7 +958,7 @@ fn closed_vector_geometry_is_written_with_its_corner_smoothing() {
     for (v, r) in network.vertices.iter_mut().zip([20.0, 0.0, 10.0, 0.0]) {
         v.radius = r;
     }
-    let id = doc.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().strokes = vec![Paint::solid(Color::BLACK)];
     // The vector's written fill and stroke outlines.
     let outlines = |doc: &Document| -> Vec<Vec<u8>> {
@@ -1000,7 +1001,7 @@ fn sharp_points_on_a_rounded_vector_stay_sharp() {
     for (v, r) in network.vertices.iter_mut().zip([8.0, 0.0, 8.0, 0.0]) {
         v.radius = r;
     }
-    let id = doc.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().corners.radii = [8.0; 4];
     let (back, _) = round_trip(&doc, "sharp point");
     let v = back.nodes().find(|n| matches!(n.kind, NodeKind::Vector { .. })).unwrap();
@@ -1182,14 +1183,14 @@ fn grid_track_sizes_round_trip() {
     let grid = doc.create(page, NodeKind::Frame, "Grid", 0.0, 0.0, 400.0, 200.0).unwrap();
     {
         let node = doc.node_mut(grid).unwrap();
-        node.layout = Some(Box::new(AutoLayout {
+        node.layout = Some(AutoLayout {
             mode: LayoutMode::Grid,
             grid_columns: 3,
             grid_rows: 2,
             column_tracks: vec![GridTrack::fixed(120.0), GridTrack::fill(2.0), GridTrack::hug()],
             row_tracks: vec![GridTrack::fill(1.0), GridTrack::fixed(50.0)],
             ..AutoLayout::default()
-        }));
+        });
     }
     let (bytes, warnings) = export(&doc, None).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -1236,14 +1237,14 @@ fn instance_grid_tracks_clear_the_mains_sizes() {
         column_tracks: vec![GridTrack::fixed(120.0); 2],
         ..AutoLayout::default()
     };
-    doc.node_mut(grid).unwrap().layout = Some(Box::new(layout.clone()));
+    doc.node_mut(grid).unwrap().layout = Some(layout.clone());
     let inst = doc.alloc_id();
     let mut n = doc.node(main).unwrap().clone();
     (n.id, n.kind, n.parent, n.children) = (inst, NodeKind::Instance { component: main, props: BTreeMap::new() }, None, Vec::new());
     doc.insert(n, page, None).unwrap();
     let mut layer = doc.node(grid).unwrap().clone();
     (layer.id, layer.parent, layer.source) = (doc.alloc_id(), None, Some(grid));
-    layer.layout = Some(Box::new(AutoLayout { column_tracks: Vec::new(), ..layout }));
+    layer.layout = Some(AutoLayout { column_tracks: Vec::new(), ..layout });
     doc.insert(layer, inst, None).unwrap();
     let (bytes, _) = export(&doc, None).unwrap();
     let (back, _) = import(&bytes, "File").unwrap();
@@ -1272,7 +1273,7 @@ fn frame_size_limits_survive_without_auto_layout_parent() {
     let page = doc.first_page().unwrap();
     let id = doc.create(page, NodeKind::Frame, "Subject", 0.0, 0.0, 100.0, 100.0).unwrap();
     let node = doc.node_mut(id).unwrap();
-    node.layout = Some(Box::new(AutoLayout::default()));
+    node.layout = Some(AutoLayout::default());
     node.child_layout.min_w = Some(80.0);
     node.child_layout.max_w = Some(150.0);
     node.child_layout.min_h = Some(60.0);
@@ -1281,7 +1282,7 @@ fn frame_size_limits_survive_without_auto_layout_parent() {
 
     let mut nested = doc.clone();
     let wrapper = nested.create(page, NodeKind::Frame, "Wrapper", 0.0, 0.0, 300.0, 300.0).unwrap();
-    nested.node_mut(wrapper).unwrap().layout = Some(Box::new(AutoLayout::default()));
+    nested.node_mut(wrapper).unwrap().layout = Some(AutoLayout::default());
     nested.reparent(id, wrapper, None).unwrap();
     assert_eq!(limits(&nested), expected, "auto layout parent");
     nested.node_mut(wrapper).unwrap().layout = None;
@@ -1381,7 +1382,8 @@ fn images_are_named_by_the_sha1_of_their_bytes() {
     assert_eq!(export::sha1_hex(&vec![b'a'; 1_000_000]), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
     let (bytes, _) = export(&generate(3), None).unwrap();
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).unwrap();
-    let names: Vec<String> = z.file_names().filter(|n| n.starts_with("images/")).map(str::to_string).collect();
+    let names: Vec<String> =
+        z.file_names().map(|name| name.expect("ZIP member name")).filter(|n| n.starts_with("images/")).map(std::borrow::Cow::into_owned).collect();
     assert!(!names.is_empty());
     for name in names {
         let data = crate::read_member(&mut z, &name, 1 << 26).unwrap();
@@ -1409,7 +1411,7 @@ fn an_axis_without_a_maximum_size_is_written_as_infinite() {
     let page = doc.first_page().unwrap();
     let id = doc.create(page, NodeKind::Frame, "Subject", 0.0, 0.0, 100.0, 100.0).unwrap();
     let node = doc.node_mut(id).unwrap();
-    node.layout = Some(Box::new(AutoLayout::default()));
+    node.layout = Some(AutoLayout::default());
     node.child_layout.max_w = Some(1200.0);
     node.child_layout.min_h = Some(40.0);
     let (bytes, _) = export(&doc, None).unwrap();
@@ -1475,7 +1477,7 @@ fn set_with_properties() -> (Document, NodeId) {
         let v = doc
             .create(set, NodeKind::Component { description: String::new(), props, prop_order: Vec::new() }, name, 0.0, 60.0 * i as f64, 120.0, 40.0)
             .unwrap();
-        let label = doc.create(v, NodeKind::Text(Box::new(TextData::new("Button"))), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
+        let label = doc.create(v, NodeKind::Text(TextData::new("Button").into()), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
         doc.node_mut(label).unwrap().prop_refs.insert("characters".into(), "Label".into());
         // The icon is an instance placed in the variant: like the editor's, its `source` is its
         // main, which the binding doesn't belong to.
@@ -1632,14 +1634,14 @@ fn grid_track_sizes_are_written_and_read_back() {
     let page = doc.first_page().unwrap();
     let id = doc.create(page, NodeKind::Frame, "Row", 0.0, 0.0, 720.0, 70.0).unwrap();
     let columns = vec![GridTrack::fixed(320.0), GridTrack::hug(), GridTrack { sizing: Sizing::Fill, value: 2.0 }, GridTrack::fixed(34.0)];
-    doc.node_mut(id).unwrap().layout = Some(Box::new(AutoLayout {
+    doc.node_mut(id).unwrap().layout = Some(AutoLayout {
         mode: LayoutMode::Grid,
         grid_columns: 4,
         grid_rows: 1,
         column_tracks: columns.clone(),
         row_tracks: vec![GridTrack::fixed(69.0)],
         ..AutoLayout::default()
-    }));
+    });
     let (bytes, warnings) = export(&doc, None).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let archive = Archive::open(&bytes).unwrap();
@@ -1737,7 +1739,7 @@ fn text_with_thousands_of_distinct_styles_exports_in_linear_time() {
     td.runs = (0..20_000)
         .map(|i| StyleRun { start: i, end: i + 1, style: TextStyle { font_size: 8.0 + i as f64 / 100.0, ..TextStyle::default() } })
         .collect();
-    doc.create(p, NodeKind::Text(Box::new(td)), "T", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 100.0, 100.0).unwrap();
     let start = std::time::Instant::now();
     let (bytes, _) = export(&doc, None).unwrap();
     assert!(!bytes.is_empty());

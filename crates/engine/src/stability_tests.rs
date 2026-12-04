@@ -16,7 +16,7 @@ fn deep(depth: usize) -> Session {
         parent = doc.create(parent, NodeKind::Frame, &format!("Frame {i}"), 1.0, 1.0, 100.0, 100.0).unwrap();
     }
     doc.create(parent, NodeKind::Rectangle, "Rect", 0.0, 0.0, 10.0, 10.0).unwrap();
-    doc.create(parent, NodeKind::Text(Box::new(figcraft_doc::TextData::new("hello"))), "Text", 0.0, 0.0, 50.0, 20.0).unwrap();
+    doc.create(parent, NodeKind::Text(figcraft_doc::TextData::new("hello").into()), "Text", 0.0, 0.0, 50.0, 20.0).unwrap();
     s
 }
 
@@ -211,7 +211,7 @@ fn wide(n: usize) -> Session {
         let (x, y) = ((i % 50) as f64 * 3.0, (i / 50 % 50) as f64 * 3.0);
         match i % 3 {
             0 => doc.create(f, NodeKind::Rectangle, &format!("Button {i}"), x, y, 40.0, 20.0),
-            1 => doc.create(f, NodeKind::Text(Box::new(figcraft_doc::TextData::new("hello world"))), &format!("Label {i}"), x, y, 80.0, 20.0),
+            1 => doc.create(f, NodeKind::Text(figcraft_doc::TextData::new("hello world").into()), &format!("Label {i}"), x, y, 80.0, 20.0),
             _ => doc.create(f, NodeKind::Frame, &format!("Card {i}"), x, y, 60.0, 60.0),
         }
         .unwrap();

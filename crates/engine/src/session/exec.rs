@@ -3,10 +3,11 @@ use super::{
     components, events, find_command, guard, library, normalize, params, textpreview,
 };
 
-/// Whether a command, or a batch wrapping one, imports a file passed as Base64 `data`.
+/// Whether a command, or a batch wrapping one, passes a file as Base64 `data`: an import, or a
+/// capture to compare with the design.
 fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
     match id {
-        "file.import" | "image.replace" => params::get(params, "data").is_some(),
+        "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {
                 c.get("command").and_then(Value::as_str).zip(c.get("params")).is_some_and(|(id, params)| command_carries_import_bytes(id, params))
@@ -112,11 +113,12 @@ impl Session {
             return self.execute_generic(id, params);
         }
         crate::cmd::refuse_unknown_params(id, params)?;
-        board::refuse_on_board(self, id)?;
-        // Writing a file out would write the first page alone.
-        if self.ds().is_ok_and(|d| d.loading.is_some()) && (id.starts_with("file.save") || id.starts_with("file.export") || id == "file.duplicate") {
-            return Err(EngineError::Disabled(id.into(), crate::doc_state::LOADING_READ_ONLY.into()));
+        // A disk refresh manages its own saved baselines and skips busy/live documents. Running
+        // edit bookkeeping here would end previews, normalise replacements and mark them dirty.
+        if id == "file.refresh" {
+            return guard::run(id, || (spec.run)(self, params));
         }
+        board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
         if id == "file.revert" && self.live().doc_uid.is_some() {
             return Err(EngineError::Disabled(id.into(), "leave the live session before reverting to the saved file".into()));
@@ -148,6 +150,8 @@ impl Session {
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
+        // A failed command must not count a document selection made by a nested batch.
+        let selection_revision_before = self.document_selection_revision;
         // An inner command of a batch can panic while the outer group is still open; remember the
         // context so the panic does not clear the group's buffered events.
         let group_depth_before = self.group_depth;
@@ -156,14 +160,13 @@ impl Session {
             .and_then(|v| self.check_unique_keys(id, &before).map(|()| v))
             .and_then(|v| self.check_instance_structure(id, &before).map(|()| v))
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
-            .and_then(|v| self.check_loading(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
             .and_then(|v| self.check_finite_geometry(id, &before).map(|()| v))
             .and_then(|v| self.check_safety(id, &before).map(|()| v))
             // Normalising is part of the command: a panic in it rolls the edit back too (#1085).
-            .and_then(|v| {
+            .and_then(|mut v| {
                 guard::run(id, || {
-                    self.normalize_edit(spec, &before);
+                    self.normalize_edit(spec, &before, &mut v);
                     Ok(v)
                 })
             });
@@ -171,11 +174,12 @@ impl Session {
             Ok(_) => {
                 self.after_command(spec, before);
                 self.apply_view_prefs();
-                if spec.history && id != "edit.repeat" {
+                // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
+                if spec.history && id != "edit.repeat" && id != "image.syncEdits" {
                     self.last_command = Some((id.to_string(), params.clone()));
                 }
-                // Imported bytes already live in the document: a Base64 copy in the log would stay
-                // for the whole session.
+                // Imported bytes already live in the document, and a capture is only read: a
+                // Base64 copy in the log would stay for the whole session.
                 if !command_carries_import_bytes(id, params) {
                     self.journal.push((id.to_string(), journal_params(params)));
                     if self.journal.len() > 5000 {
@@ -195,6 +199,7 @@ impl Session {
                     ds.page = page;
                 }
                 self.clipboard = clipboard_before;
+                self.document_selection_revision = selection_revision_before;
             }
         }
         self.after_comment_command(id, params, &result, group_depth_before, pending_events_before);
@@ -238,18 +243,6 @@ impl Session {
             return Ok(());
         }
         Err(EngineError::Disabled(id.to_string(), PREVIEW_READ_ONLY.into()))
-    }
-
-    /// A tab that shows only the first page of a file still loading is read-only: refuse an edit
-    /// (it is rolled back).
-    fn check_loading(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
-        let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
-        match self.docs.iter().find(|d| d.uid == *uid) {
-            Some(ds) if ds.loading.is_some() && !Arc::ptr_eq(&ds.doc, bdoc) => {
-                Err(EngineError::Disabled(id.to_string(), crate::doc_state::LOADING_READ_ONLY.into()))
-            }
-            _ => Ok(()),
-        }
     }
 
     /// A layer's position and size stay finite: infinity and NaN are written as `null`, so a file
@@ -305,18 +298,27 @@ impl Session {
 
     /// Normalise what a command changed in the document it ran on (text boxes, groups, instances,
     /// auto layout…).
-    fn normalize_edit(&mut self, spec: &CommandSpec, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+    fn normalize_edit(&mut self, spec: &CommandSpec, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>, result: &mut Value) {
         let Some((bdoc, _, _, uid)) = before else { return };
+        let deletes = spec.id == "edit.delete" || (spec.id == "edit.repeat" && self.last_command.as_ref().is_some_and(|(id, _)| id == "edit.delete"));
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
-        // Saving may adopt the chosen filename as the document title. The encoded snapshot is
-        // already final; normalising it again would detach it from the saved baseline.
-        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs") {
+        // Saving may adopt the chosen filename as the document title, and exiting a version
+        // preview only restores the already-normalised document; normalising either again would
+        // detach it from the saved baseline.
+        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs" | "version.exitPreview") {
             normalize(ds.doc_mut(), bdoc);
+            if deletes {
+                cmd::edit::report_orphaned_instances(result, bdoc, &ds.doc);
+            }
         }
     }
 
     /// Bookkeeping after a successful command (normalised already): push undo, bump revision.
     fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+        // Count executed commands, including nested ones; scanning input JSON cannot account for failures.
+        if Self::command_shows_document(spec.id) {
+            self.document_selection_revision = self.document_selection_revision.wrapping_add(1);
+        }
         let Some((bdoc, bsel, bpage, uid)) = before else {
             if let Ok(ds) = self.ds_mut() {
                 ds.revision += 1;
@@ -327,6 +329,10 @@ impl Session {
         let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
         ds.revision += 1;
+        // A table cell picked with a click lasts only while the selection stays put.
+        if ds.selection != bsel {
+            self.tool.table_cell = None;
+        }
         if edit {
             self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
         }

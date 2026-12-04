@@ -115,6 +115,8 @@ fn view_and_sort_are_kept_in_the_preferences_and_come_back() {
     assert_eq!((View::of(&old), Sort::of(&old)), (View::Grid, Sort::default()));
     let junk: Prefs = serde_json::from_value(json!({"home_views": {"recents": "tiles"}, "home_sort": "size"})).unwrap();
     assert_eq!((View::of(&junk), Sort::of(&junk)), (View::Grid, Sort::default()));
+    let bad_order: Prefs = serde_json::from_value(json!({"home_sort": "name", "home_order": "junk"})).unwrap();
+    assert_eq!(Sort::of(&bad_order), Sort { key: SortKey::Name, descending: false });
 }
 
 /// What the services were asked to do.
@@ -332,7 +334,6 @@ fn a_click_selects_a_double_click_opens() {
     let border = s.iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.width == 2.0 && r.stroke.color == crate::theme::ACCENT));
     assert!(border, "a 2-point accent border");
     double_click(&mut u, at);
-    u.finish_opens();
     assert!(!u.app.ui.home, "a double-click opens");
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(paths[0].as_str()));
 }
@@ -375,7 +376,7 @@ fn tab_reaches_the_cards_named_for_screen_readers_arrows_move_and_enter_opens() 
     assert!(crate::a11y::focused_name(&u.ctx).starts_with("pic, "), "{}", crate::a11y::focused_name(&u.ctx));
     assert!(u.app.ui.home, "nothing opened yet");
     press(&mut u, Key::Enter);
-    u.finish_opens();
+    u.frame(vec![]);
     assert!(!u.app.ui.home);
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(paths[0].as_str()));
 }
@@ -412,7 +413,6 @@ fn the_context_menu_opens_shows_in_the_folder_and_removes() {
     click_with(&mut u, text_center(&s, "pic"), PointerButton::Secondary);
     let s = flat(&u.frame_output(vec![]).shapes);
     click(&mut u, text_center(&s, "Open"));
-    u.finish_opens();
     assert!(!u.app.ui.home);
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(paths[0].as_str()));
 }

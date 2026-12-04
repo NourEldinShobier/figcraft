@@ -13,7 +13,6 @@
 //! Entry points: [`Server::serve`] (stdio loop) and [`Server::handle_line`] (one message).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod auto;
 mod backend;
 mod headless;
 mod profile;
@@ -28,7 +27,6 @@ mod gradient_tests;
 #[cfg(test)]
 mod oversize_tests;
 
-pub use auto::Auto;
 pub use backend::{AttachError, Attached, Backend, decode_data, page_children};
 pub use headless::Headless;
 pub use profile::{CORE_TOOLS, PROFILE_ENV, Profile};
