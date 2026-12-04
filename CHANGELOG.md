@@ -2,7 +2,29 @@
 
 What changed in FigCraft's agent surface (the MCP server, the engine commands behind it, and the Claude Code plugin). Newest first. The full per-feature history is in the revision table of [ROADMAP.md](ROADMAP.md); tool parameters are in [docs/mcp.md](docs/mcp.md).
 
-To use a new build: quit and restart the FigCraft app, then restart the agent session so its MCP server reloads. `diagnostics` shows `attached: true` when the app is driven, and `tools/list` should show 67 tools (full profile).
+To use a new build: quit and restart the FigCraft app, then restart the agent session so its MCP server reloads. `diagnostics` shows `attached: true` when the app is driven, and `tools/list` should show 73 tools (full profile).
+
+## 2026-12-04: upstream v0.19.0 merge
+
+The tree now includes upstream v0.19.0 (merge commit 2f8f62315). `tools/list` shows 73 tools (full profile) and 22 with `--profile core`. No tool from the previous 68 is gone; five are new: `agent_folders`, `compare_design`, `component_mappings`, `sync_mappings` and `export_by_settings`.
+
+What upstream brought: font records stored in files, Edit in PhotoCraft, Unlock all, font fixes, and the ArtCraft Launcher's launcher/Live backend: plain `figcraft-cli mcp` finds the open window (`--headless`, `--when-closed launch|headless|error`).
+
+Dropped or renamed in the merge:
+
+- Dropped (the upstream launcher and Live backend replace them): the default-port control and ControlToken auth, and the mcp Auto backend. `--attach PORT` is deprecated but works.
+- Dropped: the fork's version journal and packed snapshots, the packed/staged `.fig` mapper, the render shadow cut-off and `bounds_cache`, and the instance icon-scale-on-resize rule.
+- Renamed: our `export_assets` is now `export_by_settings` (the `export_assets` tool stays listed). `changed_on_disk` is stamp-only.
+
+Known limits:
+
+- Two engine tests fail on a machine with the Inter variable font installed (`fig_saved_size_tests::an_unrelated_edit_keeps_the_saved_size_of_auto_size_text`, `editing_the_text_measures_it_again`): the saved size depends on the system's fonts.
+- craft-fonts is absent from this checkout, so system fonts are scanned at runtime.
+- The collab delta snapshot lacks guidelines.
+- The startup update check stays disabled.
+- Windows GNU release binaries lack the comctl32 v6 manifest and fail with STATUS_ENTRYPOINT_NOT_FOUND until it is patched in.
+
+To use it: quit and restart the FigCraft app, then restart the agent session.
 
 ## 2026-11-21: second upstream merge
 
