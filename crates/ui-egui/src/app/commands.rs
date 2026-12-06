@@ -18,6 +18,9 @@ impl FigApp {
 
     fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
+        if Self::joins_auto_save(id) {
+            self.finish_auto_saves();
+        }
         let r = self.session.execute(id, params);
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
         self.handle_ui_requests();

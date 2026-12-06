@@ -29,8 +29,9 @@ pub enum TitleBar {
     Inset,
 }
 
-/// A file being encoded for auto-save: its snapshot and, once done, its bytes.
-pub type AutoSaveEncoding = std::thread::JoinHandle<(figcraft_engine::cmd::file::FileSnapshot, figcraft_engine::Result<Vec<u8>>)>;
+/// A file being encoded and written for auto-save: its snapshot and, once done, the written file's stamp.
+pub type AutoSaveEncoding =
+    std::thread::JoinHandle<(figcraft_engine::cmd::file::FileSnapshot, figcraft_engine::Result<Option<figcraft_engine::file_access::Stamp>>)>;
 
 /// The side panels' widths: the least and most a drag of their edge gives, what a double-click on
 /// the edge puts back, and how much of the window they leave the canvas. The limits are Figma's,

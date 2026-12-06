@@ -302,14 +302,20 @@ impl FigApp {
 
     /// With auto-save on, files that have a path are saved [`AUTO_SAVE_SECS`] after they last
     /// changed (not during a gesture, a live preview or while a version is shown). The file is
-    /// encoded on a thread of its own, so a big one doesn't hold up the window, and written here.
+    /// encoded and written on a thread of its own, so a big one doesn't hold up the window.
     pub(super) fn auto_save_tick(&mut self, ctx: &egui::Context, now: f64) {
         let mut failed = self.auto_save_done();
         // The browser has no files to save to.
         let on = !cfg!(target_arch = "wasm32") && self.session.prefs.auto_save;
         let saving = &self.ui.auto_saving;
+        // An explicit save being written would race this one to the file: look again after it.
+        #[cfg(not(target_arch = "wasm32"))]
+        let explicit = self.async_control.has_in_flight();
+        #[cfg(target_arch = "wasm32")]
+        let explicit = false;
         let due = |d: &&figcraft_engine::DocState| {
-            d.path.as_deref().is_some_and(|p| d.images_lost_saving_to(p).is_none())
+            !explicit
+                && d.path.as_deref().is_some_and(|p| d.images_lost_saving_to(p).is_none())
                 && d.branch_of.is_none()
                 && d.preview.is_none()
                 && d.is_dirty()
@@ -332,9 +338,17 @@ impl FigApp {
                     let files: Vec<_> =
                         self.session.docs.iter().filter(due).map(|d| (d.uid, figcraft_engine::cmd::file::FileSnapshot::of(d))).collect();
                     for (uid, file) in files {
+                        // The write runs under the roots this frame runs in, as it did here.
+                        let roots = figcraft_engine::file_access::current();
+                        #[cfg(test)]
+                        let gate = self.ui.auto_save_gate.clone();
                         let encode = move || {
-                            let bytes = file.encode();
-                            (file, bytes)
+                            #[cfg(test)]
+                            let _held = gate.as_ref().map(|g| g.lock());
+                            let written = file
+                                .encode()
+                                .and_then(|bytes| figcraft_engine::file_access::confined(roots.as_ref(), || file.write_off_thread(&bytes)));
+                            (file, written)
                         };
                         match std::thread::Builder::new().name("figcraft-save".into()).stack_size(figcraft_render::RENDER_STACK).spawn(encode) {
                             Ok(h) => self.ui.auto_saving.push((uid, h)),
@@ -356,27 +370,45 @@ impl FigApp {
         }
     }
 
-    /// Write the files whose auto-save encoding finished; the first error, if one failed.
+    /// Record the files whose auto-save (encoded and written on a thread of its own) finished;
+    /// the first error, if one failed.
     fn auto_save_done(&mut self) -> Option<String> {
+        self.record_auto_saves(false)
+    }
+
+    /// Commands that write the file, or replace the document or the stamp recorded for its file:
+    /// an auto-save in flight is [`finish_auto_saves`](Self::finish_auto_saves)d before them.
+    pub(crate) fn joins_auto_save(id: &str) -> bool {
+        id.starts_with("file.save") || matches!(id, "file.close" | "file.revert" | "file.markSaved") || id.starts_with("file.open")
+    }
+
+    /// Wait for every auto-save in flight and record it, so a Save, Save As or close after it
+    /// starts from its result and its write can't land after theirs.
+    pub(crate) fn finish_auto_saves(&mut self) {
+        if let Some(e) = self.record_auto_saves(true) {
+            self.toast(i18n::trf("Couldn't save automatically: {error}", &[("error", &e)]));
+        }
+    }
+
+    fn record_auto_saves(&mut self, wait: bool) -> Option<String> {
         if self.ui.auto_saving.is_empty() {
             return None;
         }
         let mut failed = None;
         // A written file whose font record may be incomplete says so, as a Save does (#1025).
         let mut incomplete = None;
-        let done: Vec<_> = self.ui.auto_saving.extract_if(.., |(_, h)| h.is_finished()).collect();
+        let done: Vec<_> = self.ui.auto_saving.extract_if(.., |(_, h)| wait || h.is_finished()).collect();
         for (_, h) in done {
             let saved = match h.join() {
-                Ok((snapshot, Ok(bytes))) => {
+                Ok((snapshot, Ok(stamp))) => {
                     let result = snapshot.with_font_warning(json!({}));
-                    let saved = snapshot.save(&mut self.session, &bytes).map_err(|e| e.to_string());
-                    if saved == Ok(true) && result.get("warnings").is_some() {
+                    if snapshot.written(&mut self.session, stamp) && result.get("warnings").is_some() {
                         incomplete = Some(result);
                     }
-                    saved.map(|_| ())
+                    Ok(())
                 }
                 Ok((_, Err(e))) => Err(e.to_string()),
-                Err(_) => Err("the file couldn't be encoded".to_string()),
+                Err(_) => Err("the file couldn't be saved".to_string()),
             };
             if let Err(e) = saved {
                 failed.get_or_insert(e);

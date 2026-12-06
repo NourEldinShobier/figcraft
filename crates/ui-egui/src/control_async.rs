@@ -29,7 +29,7 @@ enum DoneSave {
 pub(crate) struct AsyncControl {
     tx: Sender<DoneSave>,
     rx: Receiver<DoneSave>,
-    in_flight: usize,
+    pub(crate) in_flight: usize,
     /// The tabs Save was chosen in while a save was being written: each is saved in turn once
     /// that one is committed, whichever tab is in front by then, under the file access roots the
     /// choice was made in (an agent's shortcut keeps its own).
@@ -123,6 +123,7 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
         }
         return true;
     }
+    app.finish_auto_saves();
     // The worker writes under the roots this frame runs in (a shortcut an agent sent keeps its own).
     let roots = figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone());
     let prepared = figcraft_engine::file_access::confined(roots.as_ref(), || PreparedNativeSave::prepare(&mut app.session, &json!({})));
@@ -213,6 +214,7 @@ fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
 }
 
 fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<ControlRequest> {
+    app.finish_auto_saves();
     let params = r.params.get("params").cloned().unwrap_or_else(|| json!({}));
     let roots = r.roots.clone().or_else(|| app.automation_roots.clone());
     let prepared = figcraft_engine::file_access::confined(roots.as_ref(), || {

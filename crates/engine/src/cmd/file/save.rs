@@ -54,6 +54,8 @@ pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
     revision: u64,
+    /// The file's stamp when the snapshot was taken, for the changed-on-disk guard of a write on another thread.
+    on_disk: Option<crate::file_access::Stamp>,
     doc: Arc<Document>,
     /// The document as last saved when the snapshot was taken: another save since makes it stale.
     saved: Arc<Document>,
@@ -68,6 +70,7 @@ impl FileSnapshot {
             uid: ds.uid,
             path: ds.path.clone(),
             revision: ds.revision,
+            on_disk: ds.on_disk.clone(),
             doc: ds.doc.clone(),
             saved: ds.saved_doc.clone(),
             page: ds.page,
@@ -116,6 +119,34 @@ impl FileSnapshot {
         write(path, bytes)?;
         ds.note_on_disk();
         Ok(self.saved_as_of(s))
+    }
+
+    /// The slow, session-free half of [`save`](Self::save), for another thread: the changed-on-disk
+    /// guard against the file as it was when the snapshot was taken, the write, and the file's new
+    /// stamp. Hand it to [`written`](Self::written) on the session's thread.
+    pub fn write_off_thread(&self, bytes: &[u8]) -> Result<Option<crate::file_access::Stamp>> {
+        let path = self.path.as_deref().ok_or(EngineError::NoDocument)?;
+        refuse_overwriting_changes(self.on_disk.as_ref(), path)?;
+        write(path, bytes)?;
+        Ok(crate::library::stat(path).ok())
+    }
+
+    /// Record the write of [`write_off_thread`](Self::write_off_thread): as [`save`](Self::save),
+    /// the file is saved as of the snapshot and later edits stay unsaved; false (nothing recorded)
+    /// when the document was closed, saved, reverted or given another path since.
+    pub fn written(self, s: &mut Session, stamp: Option<crate::file_access::Stamp>) -> bool {
+        let Some(ds) = self.tab(s) else {
+            // The document was reverted or saved meanwhile but the file was written: its recorded
+            // stamp must follow, or the next save reads the write as another app's change.
+            if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == self.uid && d.path == self.path) {
+                ds.on_disk = stamp;
+            }
+            return false;
+        };
+        ds.on_disk = stamp;
+        ds.refresh_failure = None;
+        ds.disk_conflict = None;
+        self.saved_as_of(s)
     }
 
     /// `out`, the result of saving this snapshot, with a warning when the file couldn't record

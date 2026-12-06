@@ -531,6 +531,140 @@ fn auto_save_writes_a_changed_file_then_rests() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A saved file with auto-save on and one rectangle added after, so the next auto-save is due once
+/// time passes; `held` keeps its worker from encoding and writing until dropped.
+fn auto_save_due(name: &str) -> (Harness, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>) {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("auto.figcraft");
+    let (mut h, _) = document();
+    h.run("file.save", json!({"path": path.to_string_lossy()}));
+    h.run("pref.autoSave", json!({"on": true}));
+    h.settle();
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    h.app.ui.auto_save_gate = Some(Arc::clone(&gate));
+    (h, dir, gate)
+}
+
+/// Frames until the auto-save worker is started (one tracked in flight).
+fn start_auto_save(h: &mut Harness) {
+    h.frame(vec![]);
+    h.time += crate::AUTO_SAVE_SECS + 1.0;
+    h.frame(vec![]);
+    assert_eq!(h.app.ui.auto_saving.len(), 1, "the auto-save started");
+}
+
+fn right_edge(path: &std::path::Path) -> f64 {
+    let mut t = Session::empty();
+    t.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let ds = t.ds().unwrap();
+    ds.doc.page_content_bounds(ds.page).unwrap().x1
+}
+
+/// Edits made while an auto-save is being written stay unsaved, and a second auto-save doesn't
+/// start (so can't write the same file) until the first is recorded.
+#[test]
+fn edits_during_an_auto_save_stay_unsaved_and_the_next_one_waits() {
+    let (mut h, dir, gate) = auto_save_due("inflight");
+    let held = gate.lock().unwrap();
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    start_auto_save(&mut h);
+    h.run("shape.rectangle", json!({"x": 600, "y": 300, "width": 40, "height": 40}));
+    for _ in 0..3 {
+        h.time += crate::AUTO_SAVE_SECS + 1.0;
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.ui.auto_saving.len(), 1, "no second write of the file while the first is in flight");
+    assert!(h.app.session.ds().unwrap().is_dirty());
+    drop(held);
+    let start = Instant::now();
+    while !h.app.ui.auto_saving.first().is_some_and(|(_, w)| w.is_finished()) {
+        assert!(start.elapsed() < Duration::from_secs(20), "the worker finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.frame(vec![]);
+    assert!(h.app.ui.auto_saving.is_empty(), "the finished write was recorded");
+    assert!(h.app.session.ds().unwrap().is_dirty(), "the edit made during the write is still unsaved");
+    // The next auto-save runs afterwards and brings the file up to date.
+    while h.app.session.ds().unwrap().is_dirty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "saved");
+        h.time += crate::AUTO_SAVE_SECS + 1.0;
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(right_edge(&dir.join("auto.figcraft")) >= 640.0, "the file has the later edit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Save while an auto-save is being written waits for it, so the file ends with the latest edit.
+#[test]
+fn a_save_during_an_auto_save_leaves_the_latest_content_in_the_file() {
+    let (mut h, dir, gate) = auto_save_due("explicit");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _held = gate.lock();
+        let _ = ready_tx.send(());
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    ready_rx.recv().unwrap();
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    start_auto_save(&mut h);
+    h.run("shape.rectangle", json!({"x": 600, "y": 300, "width": 40, "height": 40}));
+    assert!(h.app.run("file.save", json!({})).is_some(), "saved");
+    holder.join().unwrap();
+    assert!(h.app.ui.auto_saving.is_empty(), "the auto-save was recorded first");
+    assert!(!h.app.session.ds().unwrap().is_dirty());
+    assert!(right_edge(&dir.join("auto.figcraft")) >= 640.0, "the file has the latest edit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Revert while an auto-save is being written waits for it: the file's recorded stamp stays the
+/// one it has, so the next auto-save is not read as another app's change and does save.
+#[test]
+fn a_revert_during_an_auto_save_leaves_no_false_conflict() {
+    let (mut h, dir, gate) = auto_save_due("revert");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _held = gate.lock();
+        let _ = ready_tx.send(());
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    ready_rx.recv().unwrap();
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    start_auto_save(&mut h);
+    assert!(h.app.run("file.revert", json!({})).is_some(), "reverted");
+    holder.join().unwrap();
+    assert!(h.app.ui.auto_saving.is_empty(), "the auto-save was recorded first");
+    h.run("shape.rectangle", json!({"x": 600, "y": 300, "width": 40, "height": 40}));
+    let start = Instant::now();
+    while h.app.session.ds().unwrap().is_dirty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the next auto-save went through");
+        h.time += crate::AUTO_SAVE_SECS + 1.0;
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(right_edge(&dir.join("auto.figcraft")) >= 640.0, "the file has the later edit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An explicit save being written and an auto-save would race to the same file: the auto-save
+/// starts only once the explicit one is done.
+#[test]
+fn no_auto_save_starts_while_an_explicit_save_is_being_written() {
+    let (mut h, dir, _gate) = auto_save_due("explicit-async");
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    h.app.async_control.in_flight += 1;
+    h.frame(vec![]);
+    for _ in 0..3 {
+        h.time += crate::AUTO_SAVE_SECS + 1.0;
+        h.frame(vec![]);
+    }
+    assert!(h.app.ui.auto_saving.is_empty(), "no second write while the explicit save is in flight");
+    h.app.async_control.in_flight -= 1;
+    start_auto_save(&mut h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Asserts a hidden logic tick runs background work and advances the autosave deadline
 /// without counting a UI frame, and is idempotent at the same time.
 #[test]

@@ -832,6 +832,9 @@ pub struct UiState {
     pub disk_check_at: f64,
     /// Files being encoded for auto-save on threads of their own (tab `uid`).
     pub auto_saving: Vec<(u64, AutoSaveEncoding)>,
+    /// Tests hold this to keep an auto-save worker from starting its encode and write.
+    #[cfg(test)]
+    pub auto_save_gate: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     /// The Assets panel shows the libraries view (publish this file, enabled libraries).
     pub libraries: bool,
     /// Keyboard navigation: the region with the keyboard, keyboard mode (F6, Tab).
@@ -998,6 +1001,8 @@ impl Default for UiState {
             auto_save_at: None,
             disk_check_at: 0.0,
             auto_saving: Vec::new(),
+            #[cfg(test)]
+            auto_save_gate: None,
             libraries: false,
             nav: a11y::Nav::default(),
             plugins_window: false,
