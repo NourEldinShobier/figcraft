@@ -202,3 +202,98 @@ fn a_double_click_on_an_auto_layout_edge_hugs_and_with_alt_fills() {
     assert_eq!(sizing(&s, r), (Sizing::Fixed, Sizing::Fixed));
     assert!(s.ds().unwrap().vector_edit.is_some(), "a shape's double-click still edits its points");
 }
+
+fn rect_in(s: &mut Session, x: f64, parent: Option<NodeId>) -> NodeId {
+    let mut p = json!({"x": x, "y": 10, "width": 30, "height": 30});
+    if let Some(f) = parent {
+        p["parent"] = json!(f);
+    }
+    id_of(&ex(s, "shape.rectangle", p)["id"]).unwrap()
+}
+
+fn group_of(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    id_of(&ex(s, "object.group", json!({"ids": ids}))["id"]).unwrap()
+}
+
+fn depth(s: &Session, id: NodeId) -> usize {
+    s.doc().unwrap().ancestors(id).len()
+}
+
+/// Click at (x, y), then double-click there until the selection stops changing: each step must
+/// select a layer deeper than the last, ending on the layer of depth `leaf_depth`; Ctrl/Cmd+click
+/// lands there directly.
+fn drills_to_the_leaf(s: &mut Session, what: &str, (x, y): (f64, f64), leaf_depth: usize) {
+    ex(s, "select.none", json!({}));
+    click(s, x, y, 0.0, 1.0);
+    let mut sel = s.selection();
+    assert_eq!(sel.len(), 1, "a click selects one layer");
+    let mut d = depth(s, sel[0]);
+    assert!(d < leaf_depth, "a click does not pick the leaf");
+    for _ in 0..6 {
+        double_click(s, x, y, 0.0, 1.0);
+        let now = s.selection();
+        if now == sel {
+            break;
+        }
+        assert_eq!(now.len(), 1);
+        assert!(depth(s, now[0]) > d, "each double-click goes deeper");
+        sel = now;
+        d = depth(s, sel[0]);
+    }
+    assert_eq!(d, leaf_depth, "double-clicks reach the leaf ({what})");
+    ex(s, "select.none", json!({}));
+    let mut ev = PointerEvent::at(PointerKind::Down, x, y, 1.0);
+    ev.cmd = true;
+    s.pointer(&ev).unwrap();
+    ev.kind = PointerKind::Up;
+    s.pointer(&ev).unwrap();
+    let picked = s.selection();
+    assert_eq!(picked.len(), 1);
+    assert_eq!(depth(s, picked[0]), leaf_depth, "Ctrl/Cmd+click picks the leaf");
+}
+
+#[test]
+fn double_clicks_go_one_level_deeper_each_time_in_nested_groups() {
+    // (a) page > group > group > rect
+    let mut s = Session::new();
+    let (r1, r2, r3) = (rect_in(&mut s, 10.0, None), rect_in(&mut s, 50.0, None), rect_in(&mut s, 90.0, None));
+    let g1 = group_of(&mut s, &[r1, r2]);
+    group_of(&mut s, &[g1, r3]);
+    let d = depth(&s, r1);
+    drills_to_the_leaf(&mut s, "a", (20.0, 20.0), d);
+
+    // (b) page > frame > group > group > rect
+    let mut s = Session::new();
+    let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap();
+    let (r1, r2, r3) = (rect_in(&mut s, 10.0, Some(f)), rect_in(&mut s, 50.0, Some(f)), rect_in(&mut s, 90.0, Some(f)));
+    let g1 = group_of(&mut s, &[r1, r2]);
+    group_of(&mut s, &[g1, r3]);
+    let d = depth(&s, r1);
+    drills_to_the_leaf(&mut s, "b", (20.0, 20.0), d);
+
+    // (c) page > frame > frame > group > rect
+    let mut s = Session::new();
+    let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap();
+    let n = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200, "parent": f}))["id"]).unwrap();
+    let (r1, r2) = (rect_in(&mut s, 10.0, Some(n)), rect_in(&mut s, 50.0, Some(n)));
+    group_of(&mut s, &[r1, r2]);
+    let d = depth(&s, r1);
+    drills_to_the_leaf(&mut s, "c", (20.0, 20.0), d);
+
+    // (d) an instance of a component whose main has nested groups
+    let mut s = Session::new();
+    let (r1, r2, r3) = (rect_in(&mut s, 10.0, None), rect_in(&mut s, 50.0, None), rect_in(&mut s, 90.0, None));
+    let g1 = group_of(&mut s, &[r1, r2]);
+    let g2 = group_of(&mut s, &[g1, r3]);
+    let main = id_of(&ex(&mut s, "component.create", json!({"ids": [g2]}))["id"]).unwrap();
+    let inst = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 300, "y": 0}))["id"]).unwrap();
+    // The instance's copy of the first rectangle: three levels under the instance.
+    // The instance's copy of the first rectangle: the bottom of its first-child chain.
+    let mut leaf = inst;
+    while let Some(c) = s.doc().unwrap().node(leaf).unwrap().children.first().copied() {
+        leaf = c;
+    }
+    let leaf_depth = depth(&s, leaf);
+    assert!(leaf_depth >= depth(&s, inst) + 2, "the instance keeps the main's nested groups");
+    drills_to_the_leaf(&mut s, "d", (310.0, 20.0), leaf_depth);
+}

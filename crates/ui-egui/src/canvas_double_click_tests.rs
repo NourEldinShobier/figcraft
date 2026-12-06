@@ -161,3 +161,31 @@ fn a_shift_double_click_keeps_the_selection_handles() {
     assert_eq!(u.app.inspect()["tool"]["busy"], false, "a finished double-click leaves the tool idle");
     assert_eq!(handles(&u), 4, "the corner radius handles show again");
 }
+
+#[test]
+fn double_clicks_go_one_level_deeper_each_time_in_nested_groups() {
+    let mut s = Session::new();
+    let rect = |s: &mut Session, x: i32| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 30, "height": 30})).unwrap();
+        figcraft_engine::params::id_of(&r["id"]).unwrap()
+    };
+    let (r1, r2, r3) = (rect(&mut s, 100), rect(&mut s, 150), rect(&mut s, 200));
+    let group =
+        |s: &mut Session, ids: &[NodeId]| figcraft_engine::params::id_of(&s.execute("object.group", &json!({"ids": ids})).unwrap()["id"]).unwrap();
+    let g1 = group(&mut s, &[r1, r2]);
+    let g2 = group(&mut s, &[g1, r3]);
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    let p = u.app.to_screen(110.0, 110.0);
+    let depth = |u: &Ui| u.app.session.doc().unwrap().ancestors(u.app.session.selection()[0]).len();
+    click(&mut u, p);
+    assert_eq!(u.app.session.selection(), vec![g2]);
+    // A pause, then a double-click: one level deeper; again: the rectangle.
+    for want in [g1, r1] {
+        for _ in 0..30 {
+            u.frame(vec![]);
+        }
+        double_click_at(&mut u, p);
+        assert_eq!(u.app.session.selection(), vec![want], "depth {}", depth(&u));
+    }
+}
