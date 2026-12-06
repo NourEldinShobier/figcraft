@@ -131,6 +131,9 @@ pub struct DocState {
     pub(crate) last_touched: Option<(std::sync::Weak<Document>, Vec<NodeId>)>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
+    /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
+    /// user was told (transient, never saved).
+    pub(crate) disk_conflict: Option<library::Stamp>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
     /// The stamp each edited image file had when FigCraft last wrote it (not saved).
@@ -210,6 +213,7 @@ impl DocState {
             changesets: Default::default(),
             last_touched: None,
             refresh_failure: None,
+            disk_conflict: None,
             image_edits: Vec::new(),
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
@@ -232,10 +236,12 @@ impl DocState {
         }
     }
 
-    /// The tab's file now holds what this tab read or wrote; any failed refresh is obsolete.
+    /// The tab's file now holds what this tab read or wrote; any failed refresh or conflict with
+    /// another app's save is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
         self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
         self.refresh_failure = None;
+        self.disk_conflict = None;
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {

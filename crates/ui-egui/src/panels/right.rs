@@ -1,5 +1,6 @@
 //! The right panel: Design, Prototype and Inspect tabs.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -38,7 +39,10 @@ pub(crate) use menu::preview_blend;
 pub use menu::{blend_menu, context_popup, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup, menu_row};
 pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
-pub(crate) use stroke::{CAP_ART_W, cap_art, join_label};
+#[cfg(test)]
+pub(crate) use stroke::open_settings as open_stroke_settings;
+pub(crate) use stroke::{CAP_ART_W, Settings as StrokeSettings, cap_art, join_label};
+pub use stroke::{close_settings as close_stroke_settings, show as show_stroke_settings};
 
 /// Common value of `f` across `ids` (None when mixed or empty).
 pub(crate) fn common<T: PartialEq + Clone>(doc: &Document, ids: &[NodeId], f: impl Fn(&Node) -> T) -> Option<T> {
@@ -598,7 +602,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     ];
     // Layers in boolean groups, or one boolean group: the operation they use (checked in the menu).
     let current = figcraft_engine::booleans::shown_op(doc, sel);
-    for (icon, label, cmd) in actions.into_iter().rev() {
+    // A component or component set already selected has nothing to create (#892).
+    let can_create = figcraft_engine::cmd::component::can_create(doc, sel);
+    for (icon, label, cmd) in actions.into_iter().rev().filter(|a| a.2 != "component.create" || can_create) {
         // With several layers the component button is a dropdown: a small chevron sits beside its icon.
         let dropdown = cmd == "component.create" && sel.len() > 1;
         let bw = if dropdown { 34.0 } else { 24.0 };
@@ -643,15 +649,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             });
         } else if cmd == "component.create" && sel.len() > 1 {
             // Several layers: the button opens a menu, as Figma's does (#2088). One layer keeps the plain click.
-            let create = crate::i18n::command("component.create", "Create component");
-            let multiple = crate::i18n::command("component.createMultiple", "Create multiple components");
-            let set = crate::i18n::command("component.createSet", "Create component set");
-            // Like the layers menu, leave out what the selection can't use.
-            let can_set = figcraft_engine::cmd::component::can_create_set(doc, sel);
-            let mut entries = vec![("component.create", &create), ("component.createMultiple", &multiple)];
-            if can_set {
-                entries.push(("component.createSet", &set));
-            }
+            let entries = create_menu_entries(doc, sel);
             // Wide enough for the longest translated label (the rows grow with it, the menu never clips).
             let widest = entries
                 .iter()
@@ -672,6 +670,19 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         x -= bw + 2.0;
     }
     crate::component_panel::instance_section(app, ui, doc, sel);
+}
+
+/// The "Create component" dropdown's entries for several layers, leaving out what the selection can't use.
+fn create_menu_entries(doc: &Document, sel: &[NodeId]) -> Vec<(&'static str, Cow<'static, str>)> {
+    let mut entries = vec![("component.create", crate::i18n::command("component.create", "Create component"))];
+    // One component per layer: left out when one of them already is a component (#892).
+    if figcraft_engine::cmd::component::can_create_multiple(doc, sel) {
+        entries.push(("component.createMultiple", crate::i18n::command("component.createMultiple", "Create multiple components")));
+    }
+    if figcraft_engine::cmd::component::can_create_set(doc, sel) {
+        entries.push(("component.createSet", crate::i18n::command("component.createSet", "Create component set")));
+    }
+    entries
 }
 
 /// Whether a selected layer is an instance or in one, and whether one is inside an instance (not

@@ -4,6 +4,10 @@ What changed in FigCraft's agent surface (the MCP server, the engine commands be
 
 To use a new build: quit and restart the FigCraft app, then restart the agent session so its MCP server reloads. `diagnostics` shows `attached: true` when the app is driven, and `tools/list` should show 73 tools (full profile).
 
+## 2026-12-06: upstream merge
+
+The tree now includes upstream up to bd75eb143 (149 commits since v0.19.0's merge base 096312fff). Boards gain seven shapes with text (queue, file, folder, multiple documents, shield, summing junction and or). Tool counts are unchanged.
+
 ## 2026-12-04: upstream v0.19.0 merge
 
 The tree now includes upstream v0.19.0 (merge commit 2f8f62315). `tools/list` shows 73 tools (full profile) and 22 with `--profile core`. No tool from the previous 68 is gone; five are new: `agent_folders`, `compare_design`, `component_mappings`, `sync_mappings` and `export_by_settings`.

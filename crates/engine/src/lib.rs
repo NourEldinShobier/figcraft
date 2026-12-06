@@ -300,6 +300,8 @@ mod board_tests;
 #[cfg(test)]
 mod board_tools_tests;
 #[cfg(test)]
+mod board_widgets_tests;
+#[cfg(test)]
 mod boolean_cap_tests;
 #[cfg(test)]
 mod boolean_radius_tests;
@@ -592,6 +594,8 @@ mod measure_tests;
 #[cfg(test)]
 mod menu_gaps_tests;
 #[cfg(test)]
+mod mind_map_handle_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
@@ -679,6 +683,8 @@ mod plugin_clock_tests;
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
+#[cfg(test)]
+mod plugin_icon_tests;
 #[cfg(test)]
 mod plugin_libraries_tests;
 #[cfg(test)]
@@ -841,6 +847,8 @@ mod unknown_params_tests;
 mod uno_codegen_tests;
 #[cfg(test)]
 mod uno_component_tests;
+#[cfg(test)]
+mod variable_edit_scope_tests;
 #[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]

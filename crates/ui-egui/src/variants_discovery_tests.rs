@@ -92,11 +92,11 @@ fn the_design_panel_adds_a_variant_to_a_lone_component() {
 fn the_context_menu_lists_combine_for_two_selected_components() {
     let (s, [a, b, _], _) = doc();
     let mut u = Ui::new(s);
-    // One component: no Combine, Create component as before.
+    // One component: no Combine, and nothing to create (#892).
     select(&mut u, &[a]);
     u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![a]));
     assert!(shows(&mut u, COMBINE).is_none());
-    assert!(shows(&mut u, "Create component").is_some());
+    assert!(shows(&mut u, "Create component").is_none());
     u.app.ui.context_menu = None;
     // Two components, right-clicked on one layer row (the menu gets only that row): judged on
     // the selection, which is what the command combines.
