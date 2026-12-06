@@ -176,10 +176,21 @@ fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
 fn refuse_overwriting_changes(on_disk: Option<&crate::library::Stamp>, path: &str) -> Result<()> {
     match (on_disk, crate::library::stat(path)) {
         (Some(was), Ok(now)) if now != *was => Err(EngineError::Other(format!(
-            "{} wasn't saved: the file changed on disk since it was opened or saved here (another app or figcraft-cli wrote to it), and saving would replace those changes. Revert to saved to load them, or Save as to keep this version as well.",
-            file_stem(path)
+            "{} wasn't saved: the file changed on disk since it was opened or saved here (another app or figcraft-cli wrote to it), and saving would replace those changes. Revert to saved to load them, or Save as to keep this version as well. (saved here: {}; on disk now: {})",
+            file_stem(path),
+            describe_stamp(was),
+            describe_stamp(&now)
         ))),
         _ => Ok(()),
+    }
+}
+
+/// "N bytes at S" with S the modification time in seconds since the Unix epoch.
+fn describe_stamp(stamp: &crate::library::Stamp) -> String {
+    let secs = stamp.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    match secs {
+        Some(secs) => format!("{} bytes at {secs}", stamp.len),
+        None => format!("{} bytes, modified time unknown", stamp.len),
     }
 }
 

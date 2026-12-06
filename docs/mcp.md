@@ -19,6 +19,8 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 
+The `diagnostics` tool reports why a server is headless.
+
 **Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
 the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
 configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with

@@ -33,9 +33,11 @@ const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_CHARS: usize = 1_000;
 /// Created layer ids listed in the result.
 const MAX_LISTED: usize = 500;
-/// Elements one array holds, entries one map holds.
+/// Elements one array holds, entries one map holds (enough for the `idMap` `edit.duplicate` returns
+/// for a frame of up to 1000 layers). Rhai counts nested data in these, so they also bound how deep
+/// data nests: a limit of 200_000 overflowed the stack on nested maps.
 const MAX_ARRAY: usize = 1_000;
-const MAX_MAP: usize = 250;
+const MAX_MAP: usize = 1_000;
 /// Deepest nesting of arrays and maps passed between the script and the commands.
 const MAX_DEPTH: usize = 32;
 /// Log lines of a failed script that join its error.
@@ -45,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "script.run",
         "Run a script",
-        "{code, maxOperations? (default 200000, at most 5000000)}  runs a Rhai script as one undo step; any error undoes it all. Host functions: cmd(id, params_map) runs an engine command and returns its result (an error stops the script), cmd(id) the same without params, find(filters_map) the ids node.find finds, get(id) the layer as a map, log(text). Last expression is the result. Maps are `#{x: 10, name: \"A\"}`. No files, no import, no eval, at most 10000 commands → {value, logs, created: [ids], changed, deleted, commands, operations}; `dryRun` reports what it would change and undoes it",
+        "{code, maxOperations? (default 200000, at most 5000000)}  runs a Rhai script as one undo step; any error undoes it all. Host functions: cmd(id, params_map) runs an engine command and returns its result (an error stops the script), cmd(id) the same without params, find(filters_map) the ids node.find finds, get(id) the layer as a map (get(id, [\"parent\", ...]) adds those fields: `parent` is `()` without it), log(text). Arrays hold at most 1000 elements, maps 1000 entries, nesting 32 levels. Last expression is the result. Maps are `#{x: 10, name: \"A\"}`. No files, no import, no eval, at most 10000 commands → {value, logs, created: [ids], changed, deleted, commands, operations}; `dryRun` reports what it would change and undoes it",
         false,
         run
     )]
@@ -247,6 +249,9 @@ fn register(engine: &mut Engine, host: &Shared) {
     engine.register_fn("find", move |filters: Map| -> std::result::Result<Array, Box<EvalAltResult>> {
         let mut filters = to_json(&Dynamic::from_map(filters), 0).map_err(|e| runtime(format!("find: {e}")))?;
         if let Some(o) = filters.as_object_mut() {
+            if let Some((k, _)) = o.iter().find(|(_, v)| v.is_null()) {
+                return Err(runtime(format!("find: filter `{k}` is (): the value is missing; get() omits `parent` unless you pass fields")));
+            }
             o.entry("limit").or_insert(json!(MAX_ARRAY));
         }
         with_host(&h, |h| {
@@ -262,6 +267,11 @@ fn register(engine: &mut Engine, host: &Shared) {
     let h = host.clone();
     engine.register_fn("get", move |id: i64| -> std::result::Result<Dynamic, Box<EvalAltResult>> {
         with_host(&h, |h| h.command("node.get", &json!({"id": id})).and_then(|v| from_json(&v, 0)))
+    });
+    let h = host.clone();
+    engine.register_fn("get", move |id: i64, fields: Array| -> std::result::Result<Dynamic, Box<EvalAltResult>> {
+        let fields = to_json(&Dynamic::from_array(fields), 0).map_err(|e| runtime(format!("get: {e}")))?;
+        with_host(&h, |h| h.command("node.get", &json!({"id": id, "fields": fields})).and_then(|v| from_json(&v, 0)))
     });
     // `log` of a number is Rhai's own logarithm, so the number types are overridden here.
     let h = host.clone();
@@ -572,6 +582,34 @@ mod tests {
         assert_eq!(r["created"].as_array().unwrap().len(), 1, "{r}");
         assert_eq!(r["result"]["value"], json!(7), "{r}");
         assert_eq!(layer_count(&mut s), 0);
+    }
+
+    #[test]
+    fn find_rejects_a_missing_filter_value() {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let err = run(&mut s, "find(#{parent: get(find(#{})[0]).parent})").unwrap_err().to_string();
+        assert!(err.contains("`parent`") && err.contains("fields"), "{err}");
+    }
+
+    #[test]
+    fn get_with_fields_returns_the_parent() {
+        let mut s = Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        let c = s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let r = run(&mut s, &format!("get({c}, [\"parent\"]).parent")).unwrap();
+        assert_eq!(r["value"], f, "{r}");
+    }
+
+    #[test]
+    fn duplicating_a_large_frame_fits_the_id_map() {
+        let mut s = Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        for _ in 0..300 {
+            s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        }
+        let r = run(&mut s, &format!("let r = cmd(\"edit.duplicate\", #{{ids: [{f}]}}); r.idMap.len()")).unwrap();
+        assert!(r["value"].as_i64().unwrap() > 250, "{r}");
     }
 
     #[test]

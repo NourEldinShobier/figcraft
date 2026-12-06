@@ -181,7 +181,7 @@ enum McpPlan {
     /// `--attach ADDR`: the app started with `--control`, its token read from the file it wrote.
     Attach { addr: String, timeout: Option<std::time::Duration> },
     /// No window: `--headless`, or the ArtCraft Launcher's switch doesn't let agents use FigCraft.
-    Headless(figcraft_engine::file_access::Roots),
+    Headless(figcraft_engine::file_access::Roots, &'static str),
     /// The open window while the launcher's switch lets agents in, otherwise headless (#2740).
     Live(live::Options),
 }
@@ -210,7 +210,14 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
                 consent: Box::new(live::launcher_allows),
             }))
         }
-        _ => Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?)),
+        other => {
+            let reason = match other {
+                None => "no ArtCraft settings folder found",
+                Some(_) if a.headless => "--headless was given",
+                Some(_) => "launcher AI agents switch does not name FigCraft",
+            };
+            Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?, reason))
+        }
     }
 }
 
@@ -233,7 +240,7 @@ fn mcp(plan: McpPlan, profile: Option<&str>, io: &mut Io) -> CliResult<i32> {
             };
             (Box::new(b), None)
         }
-        McpPlan::Headless(roots) => (Box::new(figcraft_mcp::Headless::new()), Some(roots)),
+        McpPlan::Headless(roots, reason) => (Box::new(figcraft_mcp::Headless::new().with_reason(reason)), Some(roots)),
         // Each route confines itself: the window by the app's own roots, a headless session by its folders.
         McpPlan::Live(options) => (Box::new(live::LiveBackend::new(options)), None),
     };

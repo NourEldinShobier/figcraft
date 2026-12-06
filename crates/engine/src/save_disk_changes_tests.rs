@@ -42,6 +42,7 @@ fn saving_over_changes_made_on_disk_is_refused_until_asked() {
     let mut app = app_and_cli(&path);
     let err = app.execute("file.save", &json!({})).unwrap_err().to_string();
     assert!(err.contains("changed on disk"), "{err}");
+    assert!(err.contains("saved here: ") && err.contains("on disk now: ") && err.contains(" bytes"), "{err}");
     assert_eq!(page_on_disk(&path), "CLI VENCEU", "the CLI's change is still in the file");
     assert!(app.ds().unwrap().is_dirty(), "the app's edit stays unsaved");
     // Asked to, the save replaces it; from then on the file is the app's again.

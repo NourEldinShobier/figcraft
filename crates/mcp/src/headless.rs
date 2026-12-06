@@ -13,6 +13,8 @@ pub struct Headless {
     pub session: Session,
     /// [`Backend::target`].
     target: Option<Value>,
+    /// Why this server is headless, shown by [`Backend::describe`]; empty when not known.
+    reason: &'static str,
 }
 
 impl Default for Headless {
@@ -53,7 +55,13 @@ impl Headless {
         if !session.live.available() {
             session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(|| {}))));
         }
-        Self { session, target: None }
+        Self { session, target: None, reason: "" }
+    }
+
+    /// Say why this session is headless ([`Backend::describe`]).
+    pub fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = reason;
+        self
     }
 
     fn execute(&mut self, cmd: &str, params: &Value) -> Result<Value, String> {
@@ -335,7 +343,10 @@ impl Backend for Headless {
     }
 
     fn describe(&self) -> String {
-        "headless (in-process engine session; no window). Edits change a copy in this process, not the open FigCraft window: start FigCraft first (it listens on port 7979) and restart this server, or save the file and let the window reload it".into()
+        let why = if self.reason.is_empty() { String::new() } else { format!(" headless because: {}.", self.reason) };
+        format!(
+            "headless (in-process engine session; no window).{why} Edits change a copy in this process, not the open FigCraft window: turn on FigCraft in the ArtCraft Launcher \"AI agents\" switch and restart this server, or save the file and let the window reload it"
+        )
     }
 
     fn agent_folders(&mut self) -> Result<Value, String> {
