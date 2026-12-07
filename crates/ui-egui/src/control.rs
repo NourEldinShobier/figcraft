@@ -799,11 +799,28 @@ fn settle_arrival(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, n
     figcraft_engine::file_access::confined(r.roots.as_ref(), || commit_shot(&r.state, &r.id, &r.reply, r.deadline, &app.clock, encoded));
 }
 
+/// Most seconds one frame spends routing queued control requests: an agent's burst runs over
+/// several frames, so the person's input and painting apply between its commands.
+pub(crate) const FRAME_BUDGET: f64 = 0.008;
+
 /// Admit queued captures for the window drawing now; other windows keep waiting for their frame.
+/// At least one request runs per frame (a long one runs whole); past the budget the rest stay
+/// queued, in order, for the next frame.
 fn admit_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now: f64) {
-    for r in std::mem::take(&mut app.control_queue) {
+    let start = app.clock.now();
+    let mut queue = std::mem::take(&mut app.control_queue).into_iter();
+    for r in queue.by_ref() {
         route_queued(app, ctx, viewport, now, r);
+        if app.clock.now() - start >= app.control_budget {
+            break;
+        }
     }
+    let rest: Vec<_> = queue.collect();
+    if !rest.is_empty() {
+        ctx.request_repaint();
+    }
+    // Behind anything put back above, which was queued earlier.
+    app.control_queue.extend(rest);
 }
 
 /// Route one queued control request: retarget another window, admit a capture, or run a
@@ -1830,3 +1847,6 @@ mod document_tests;
 
 #[cfg(test)]
 mod focus_tests;
+
+#[cfg(test)]
+mod budget_tests;

@@ -1048,6 +1048,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// Most seconds one frame spends running queued control requests ([`control::FRAME_BUDGET`];
+    /// tests lower it).
+    pub(crate) control_budget: f64,
     /// Off-UI-thread workers for slow control requests (`file.save` and `ui.render`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async_control: control_async::AsyncControl,

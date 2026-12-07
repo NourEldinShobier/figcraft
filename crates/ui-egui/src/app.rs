@@ -41,6 +41,7 @@ impl FigApp {
             field_focus: false,
             panels_unsaved: false,
             control_queue: Vec::new(),
+            control_budget: crate::control::FRAME_BUDGET,
             #[cfg(not(target_arch = "wasm32"))]
             async_control: crate::control_async::AsyncControl::default(),
             #[cfg(not(target_arch = "wasm32"))]
