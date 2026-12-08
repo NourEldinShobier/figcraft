@@ -195,7 +195,63 @@ pub fn hit_leaf(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolR
 /// [`hit_leaf`] with `opts` (a deep pick reaches through unfilled nested frames, see [`HitOpts::deep`]) and an `image` sampler (see [`ImageCoverage`]).
 pub fn hit_leaf_opts(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
     let p = doc.node(page)?;
-    p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, *c, pt)))
+    first_hit(
+        doc,
+        p.children
+            .iter()
+            .rev()
+            .filter_map(|c| Some((*c, hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, *c, pt))?))),
+    )
+    .map(|(id, _)| id)
+}
+
+/// Which of `hits` (each sibling hit, topmost first, with what [`hit_rec`] returned for it) takes
+/// the pick: the topmost, except that one hit only by the empty box of a [`see_through`] overlay
+/// gives way to a lower [`stacked`] overlay that draws something there (also when a group holds
+/// it), so of a stack of unfilled frames the one with a layer under the pointer is picked. Any
+/// other layer under the empty box stays covered by it, as a plain click on a device chrome
+/// instance shows, and the box then counts as content if that layer is. Stops at the first
+/// sibling that decides, so the siblings below aren't walked.
+fn first_hit(doc: &Document, hits: impl Iterator<Item = (NodeId, (NodeId, bool))>) -> Option<(NodeId, bool)> {
+    let mut fallback = None;
+    for (c, h) in hits {
+        match fallback {
+            None if h.1 => return Some(h),
+            None => fallback = Some(h),
+            Some(_) if in_overlay(doc, c, h.0) => {
+                if h.1 {
+                    return Some(h);
+                }
+            }
+            Some((id, _)) => return Some((id, h.1)),
+        }
+    }
+    fallback
+}
+
+/// Whether `leaf`, hit within sibling `c`, is drawn by a [`stacked`] overlay: the first layer
+/// from `c` toward `leaf` that isn't a group is one.
+fn in_overlay(doc: &Document, c: NodeId, leaf: NodeId) -> bool {
+    let mut chain = doc.ancestors(leaf);
+    chain.reverse();
+    chain.push(leaf);
+    chain
+        .into_iter()
+        .skip_while(|a| *a != c)
+        .find(|a| !doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Group)))
+        .is_some_and(|a| stacked(doc, a))
+}
+
+/// Whether `id` is a stacked overlay: a [`see_through`] frame whose box covers the nearest layer
+/// holding it that isn't a group, like the parts of a window or screens laid over each other.
+pub fn stacked(doc: &Document, id: NodeId) -> bool {
+    let Some(n) = doc.node(id) else { return false };
+    let holder = doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|p| !matches!(p.kind, NodeKind::Group)));
+    see_through(doc, n)
+        && match (doc.world_bounds(id), holder.and_then(|h| doc.world_bounds(h))) {
+            (Some(b), Some(p)) => b.x0 <= p.x0 + 0.5 && b.y0 <= p.y0 + 0.5 && b.x1 >= p.x1 - 0.5 && b.y1 >= p.y1 - 0.5,
+            _ => false,
+        }
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
@@ -223,7 +279,7 @@ pub fn hit_in(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolRes
 
 /// [`hit_in`] with `opts` (see [`hit_leaf_opts`]).
 pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
-    hit_rec(doc, root, pt, tol, 0, result, None, opts, image)
+    hit_rec(doc, root, pt, tol, 0, result, None, opts, image).map(|(id, _)| id)
 }
 
 /// [`hit_leaf`] (or [`hit_in`] for a `root` that isn't a page) in outline mode: shapes are hit
@@ -236,6 +292,7 @@ pub fn hit_outlines(doc: &Document, root: NodeId, pt: Point, tol: f64, result: B
         Some(p) if p.is_page() => p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, Some(also), HitOpts::default(), None)),
         _ => hit_rec(doc, root, pt, tol, 0, result, Some(also), HitOpts::default(), None),
     }
+    .map(|(id, _)| id)
 }
 
 /// What outline mode shows besides the shapes' outlines (see [`hit_outlines`]).
@@ -269,13 +326,14 @@ pub struct HitOpts {
 /// Whether `pt` hits `n` itself for a pick with `opts` ([`hits_node_itself`], but see
 /// [`HitOpts::deep`]).
 fn hits_self(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, outline: bool, opts: HitOpts, image: ImageCoverage) -> bool {
-    let see_through = opts.deep
-        && !outline
-        && n.kind.is_frame_like()
-        && !n.is_board_atom()
-        && !is_board(doc, n)
-        && !n.fills.iter().any(|f| f.visible && f.opacity > 0.0);
-    !see_through && hits_node_itself(doc, id, n, pt, tol, outline, image)
+    !(opts.deep && !outline && see_through(doc, n)) && hits_node_itself(doc, id, n, pt, tol, outline, image)
+}
+
+/// Whether `n` is an unfilled nested frame, component or instance: its box draws nothing of its
+/// own (a stroke aside), so a deep pick sees through it and a plain pick prefers what a sibling
+/// draws there. Board objects and boards (see [`is_board`]) never are.
+pub fn see_through(doc: &Document, n: &Node) -> bool {
+    n.kind.is_frame_like() && !n.is_board_atom() && !is_board(doc, n) && !n.fills.iter().any(|f| f.visible && f.opacity > 0.0)
 }
 
 /// Whether `n` sits on the page or directly in a section: a top-level frame, which a pick
@@ -284,6 +342,8 @@ fn is_board(doc: &Document, n: &Node) -> bool {
     n.parent.and_then(|p| doc.node(p)).is_none_or(|p| p.is_page() || matches!(p.kind, NodeKind::Section { .. }))
 }
 
+/// The innermost layer under `pt` within `id`, and whether that hit is real content (`false`: only
+/// the empty box of a [`see_through`] frame, which gives way to a lower overlay's content, see [`first_hit`]).
 fn hit_rec(
     doc: &Document,
     id: NodeId,
@@ -294,7 +354,7 @@ fn hit_rec(
     also: Option<OutlineHits>,
     opts: HitOpts,
     image: ImageCoverage,
-) -> Option<NodeId> {
+) -> Option<(NodeId, bool)> {
     if depth > 512 {
         return None;
     }
@@ -304,7 +364,7 @@ fn hit_rec(
         return None;
     }
     if let NodeKind::Section { contents_hidden: true } = n.kind {
-        return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some(id);
+        return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some((id, true));
     }
     let clips = n.clip && n.kind.is_frame_like();
     // Clipping follows the frame's shape, not its image's pixels.
@@ -318,18 +378,25 @@ fn hit_rec(
     if in_result == Some(false) {
         return None;
     }
-    for c in n.paint_order().rev() {
-        if let Some(h) = hit_rec(doc, c, pt, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, pt)) {
-            return Some(h);
-        }
+    let kid = first_hit(
+        doc,
+        n.paint_order()
+            .rev()
+            .filter_map(|c| Some((c, hit_rec(doc, c, pt, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, pt))?))),
+    );
+    if kid.is_some_and(|k| k.1) {
+        return kid;
     }
-    if in_result == Some(true)
+    let own = in_result == Some(true)
         || hits_self(doc, id, n, pt, tol, outline, opts, image)
-        || also.is_some_and(|a| a.bounds) && on_box_edge(doc, id, n, pt, tol)
-    {
-        return Some(id);
+        || also.is_some_and(|a| a.bounds) && on_box_edge(doc, id, n, pt, tol);
+    // Outline mode keeps plain topmost-first picking: every hit counts as content there.
+    let content = own && (outline || !see_through(doc, n));
+    match kid {
+        // A child's empty box still takes the pick over this layer, as before.
+        Some((k, _)) => Some((k, content)),
+        None => own.then_some((id, content)),
     }
-    None
 }
 
 /// Every visible, unlocked layer under `pt`: [`layers_at_opts`] with the default options.

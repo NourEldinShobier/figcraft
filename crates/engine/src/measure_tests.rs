@@ -154,6 +154,39 @@ fn cmd_alt_measures_to_nested_layers() {
 }
 
 #[test]
+fn alt_hover_measures_through_full_size_unfilled_overlay_frames() {
+    let mut s = Session::new();
+    let page = frame(&mut s, 0.0, 0.0, 400.0, 300.0);
+    // Six unfilled frames the size of their parent, stacked at its origin (screens or states).
+    let overlays: Vec<NodeId> = (0..6)
+        .map(|_| {
+            let o = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300, "parent": page}))["id"]).unwrap();
+            ex(&mut s, "node.set", json!({"id": o, "props": {"fills": []}}));
+            o
+        })
+        .collect();
+    let a = rect(&mut s, 20.0, 20.0, 40.0, 40.0, Some(overlays[0]));
+    let same = rect(&mut s, 120.0, 20.0, 40.0, 40.0, Some(overlays[0]));
+    let other = rect(&mut s, 20.0, 200.0, 40.0, 40.0, Some(overlays[1]));
+    ex(&mut s, "select.set", json!({"ids": [a]}));
+    let bounds = |s: &Session, id: NodeId| s.doc().unwrap().world_bounds(id).map(|b| [b.x0, b.y0, b.x1, b.y1]);
+    // A layer in the same overlay, under five overlays above it: the gap to it, not the overlay's edges.
+    let g = hover(&mut s, 140.0, 40.0, true, false, false);
+    assert_eq!(s.tool.overlay.measure_box, bounds(&s, same), "the hovered layer is measured, not the topmost overlay");
+    assert_eq!(labelled(&g), vec![("60".into(), [60, 40, 120, 40])]);
+    // A layer in another overlay, measured live as the pointer moves, with no click.
+    let g = hover(&mut s, 40.0, 220.0, true, false, false);
+    assert_eq!(s.tool.overlay.measure_box, bounds(&s, other));
+    assert_eq!(labelled(&g), vec![("140".into(), [40, 60, 40, 200])]);
+    // Empty space: to the edges of what holds the selection.
+    let g = hover(&mut s, 300.0, 150.0, true, false, false);
+    assert_eq!(labels(&g), vec!["20", "20", "240", "340"]);
+    // Releasing Alt clears the lines.
+    assert!(hover(&mut s, 40.0, 220.0, false, false, false).is_empty());
+    assert_eq!(s.tool.overlay.measure_box, None);
+}
+
+#[test]
 fn rotated_and_multiple_selections_measure_by_their_bounds() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0, 0.0, 40.0, 40.0, None);
@@ -267,4 +300,24 @@ fn leaving_the_canvas_clears_the_hover_measurement() {
     assert!(!hover(&mut s, 125.0, 25.0, false, false, false).is_empty());
     s.pointer_left();
     assert!(s.tool.overlay.guides.is_empty());
+}
+
+/// An unfilled frame smaller than its parent (an auto layout row or an outlined button) is
+/// measured as a click selects it, not its inner layer; over it while selected, to its parent.
+#[test]
+fn alt_hover_measures_to_a_smaller_unfilled_frame_not_its_layer() {
+    let mut s = Session::new();
+    let page = frame(&mut s, 0.0, 0.0, 400.0, 300.0);
+    let card = id_of(&ex(&mut s, "frame.create", json!({"x": 100, "y": 100, "width": 150, "height": 100, "parent": page}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": card, "props": {"fills": []}}));
+    let inner = rect(&mut s, 20.0, 20.0, 40.0, 40.0, Some(card));
+    let other = rect(&mut s, 10.0, 10.0, 40.0, 40.0, Some(page));
+    let bounds = |s: &Session, id: NodeId| s.doc().unwrap().world_bounds(id).map(|b| [b.x0, b.y0, b.x1, b.y1]);
+    let c = s.doc().unwrap().world_bounds(inner).unwrap().center();
+    ex(&mut s, "select.set", json!({"ids": [other]}));
+    hover(&mut s, c.x, c.y, true, false, false);
+    assert_eq!(s.tool.overlay.measure_box, bounds(&s, card), "the frame a click selects is measured");
+    ex(&mut s, "select.set", json!({"ids": [card]}));
+    hover(&mut s, c.x, c.y, true, false, false);
+    assert_eq!(s.tool.overlay.measure_box, bounds(&s, page), "over the selection, its parent");
 }

@@ -297,3 +297,106 @@ fn double_clicks_go_one_level_deeper_each_time_in_nested_groups() {
     assert!(leaf_depth >= depth(&s, inst) + 2, "the instance keeps the main's nested groups");
     drills_to_the_leaf(&mut s, "d", (310.0, 20.0), leaf_depth);
 }
+
+/// As an HTML import lays a page out: a board holding a window frame whose parts (title bar,
+/// sidebar, footer) are each an unfilled frame the window's full size, stacked at its origin, with
+/// small visible layers inside. A double-click on a part's visible layer enters that part, then
+/// the layer; the parts stacked above it draw nothing there and don't take the click.
+#[test]
+fn double_clicks_enter_the_overlay_frame_that_draws_under_the_pointer() {
+    let mut s = Session::new();
+    let board = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap();
+    let window = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300, "parent": board}))["id"]).unwrap();
+    let mut parts = Vec::new();
+    for x in [10.0, 150.0, 290.0] {
+        let part = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300, "parent": window}))["id"]).unwrap();
+        ex(&mut s, "node.set", json!({"id": part, "props": {"fills": [], "clip": false}}));
+        parts.push((part, rect_in(&mut s, x, Some(part))));
+    }
+    // Each part (bottom, middle, top of the stack): its rectangle's middle.
+    for (i, (part, rect)) in parts.iter().copied().enumerate() {
+        let b = s.doc().unwrap().world_bounds(rect).unwrap();
+        let (x, y) = (b.center().x, b.center().y);
+        ex(&mut s, "select.none", json!({}));
+        click(&mut s, x, y, 0.0, 1.0);
+        assert_eq!(s.selection(), vec![window], "a click picks the board's child (part {i})");
+        double_click(&mut s, x, y, 0.0, 1.0);
+        assert_eq!(s.selection(), vec![part], "a double-click enters the part that draws here (part {i})");
+        double_click(&mut s, x, y, 0.0, 1.0);
+        assert_eq!(s.selection(), vec![rect], "the next one reaches its rectangle (part {i})");
+    }
+}
+
+/// An unfilled frame `w` by `h` at (`x`, 0) in `parent`, which doesn't clip.
+fn unfilled(s: &mut Session, parent: NodeId, x: f64, w: f64, h: f64) -> NodeId {
+    let f = id_of(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": w, "height": h, "parent": parent}))["id"]).unwrap();
+    ex(s, "node.set", json!({"id": f, "props": {"fills": [], "clip": false}}));
+    f
+}
+
+fn board(s: &mut Session) -> NodeId {
+    id_of(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap()
+}
+
+/// A click on a layer drawn in a stacked overlay picks that overlay, with the overlays stacked
+/// above it giving way whatever wraps them, while a plain layer stays covered by an empty box
+/// above it, and so does what it covers in turn.
+#[test]
+fn a_click_through_stacked_overlays_picks_what_is_drawn_on_top() {
+    let center = |s: &Session, id: NodeId| s.doc().unwrap().world_bounds(id).unwrap().center();
+    let pick = |s: &mut Session, id: NodeId| {
+        let c = center(s, id);
+        ex(s, "select.none", json!({}));
+        click(s, c.x, c.y, 0.0, 1.0);
+        s.selection()
+    };
+    // A plain rectangle in the top overlay, under that overlay's own empty full-size frame, hides
+    // the lower overlay's rectangle at the same spot.
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let lower = unfilled(&mut s, b, 0.0, 400.0, 300.0);
+    let hidden = rect_in(&mut s, 60.0, Some(lower));
+    let top = unfilled(&mut s, b, 0.0, 400.0, 300.0);
+    rect_in(&mut s, 60.0, Some(top));
+    unfilled(&mut s, top, 0.0, 400.0, 300.0);
+    assert_eq!(pick(&mut s, hidden), vec![top], "the layer drawn over the lower overlay's covers it");
+    // An overlay in a group shows through an empty overlay above it.
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let wrapped = unfilled(&mut s, b, 0.0, 400.0, 300.0);
+    let r = rect_in(&mut s, 60.0, Some(wrapped));
+    let g = group_of(&mut s, &[wrapped]);
+    unfilled(&mut s, b, 0.0, 400.0, 300.0);
+    assert_eq!(pick(&mut s, r), vec![g], "the grouped overlay's layer is picked");
+    // A smaller unfilled frame under a full-size unfilled one (device chrome over a body) is
+    // covered by its box, as a plain layer is.
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let body = unfilled(&mut s, b, 20.0, 200.0, 100.0);
+    let content = rect_in(&mut s, 60.0, Some(body));
+    let chrome = unfilled(&mut s, b, 0.0, 400.0, 300.0);
+    rect_in(&mut s, 300.0, Some(chrome));
+    assert_eq!(pick(&mut s, content), vec![chrome], "the chrome's box covers the body");
+}
+
+/// With the top overlay selected, a click on a lower overlay's layer selects that overlay, as the
+/// hover shows: the selected overlay's empty box doesn't keep the press.
+#[test]
+fn a_click_on_a_lower_overlay_leaves_the_selected_top_overlay() {
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let parts: Vec<(NodeId, NodeId)> = [10.0, 150.0]
+        .into_iter()
+        .map(|x| {
+            let part = unfilled(&mut s, b, 0.0, 400.0, 300.0);
+            (part, rect_in(&mut s, x, Some(part)))
+        })
+        .collect();
+    let (lower, r) = parts[0];
+    ex(&mut s, "select.set", json!({"ids": [parts[1].0]}));
+    let c = s.doc().unwrap().world_bounds(r).unwrap().center();
+    s.pointer(&PointerEvent::at(PointerKind::Hover, c.x, c.y, 1.0)).unwrap();
+    assert_eq!(s.ds().unwrap().hover, Some(lower), "the hover shows the lower overlay");
+    click(&mut s, c.x, c.y, 0.0, 1.0);
+    assert_eq!(s.selection(), vec![lower], "and a click selects it");
+}

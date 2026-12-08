@@ -351,6 +351,18 @@ pub fn hover_lines(doc: &Document, page: NodeId, sel: &[NodeId], hover: Hover) -
     }
 }
 
+/// What Alt-hover measures to when a click on `leaf` would select `target`: past unfilled frames
+/// that hold `leaf` and cover their whole parent (see [`figcraft_doc::geometry::stacked`]), to the
+/// first layer toward `leaf` that doesn't (or `leaf`). A layer in `sel` stops the walk, so over the
+/// selection Alt still measures to its parent.
+pub fn measure_target(doc: &Document, target: NodeId, leaf: NodeId, sel: &[NodeId]) -> NodeId {
+    let mut chain = doc.ancestors(leaf);
+    chain.reverse();
+    chain.push(leaf);
+    let Some(i) = chain.iter().position(|c| *c == target) else { return target };
+    chain.into_iter().skip(i).find(|c| sel.contains(c) || !figcraft_doc::geometry::stacked(doc, *c)).unwrap_or(leaf)
+}
+
 /// The selection's parent when it isn't the page.
 pub fn parent_of(doc: &Document, page: NodeId, sel: &[NodeId]) -> Option<NodeId> {
     sel.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent).filter(|p| *p != page && !doc.node(*p).is_some_and(|n| n.is_page()))

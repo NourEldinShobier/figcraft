@@ -317,16 +317,19 @@ impl Session {
                     cursor = Cursor::Copy;
                 }
                 if ev.alt || self.tool.dev_mode {
-                    use crate::distance::{Hover, guide_at, hover_lines, padding_frame, parent_of};
+                    use crate::distance::{Hover, guide_at, hover_lines, measure_target, padding_frame, parent_of};
                     // Shift+Alt over an auto layout frame: its padding and gaps. Otherwise from the
                     // selection to a ruler guide, the hovered layer or (over empty canvas) the parent.
-                    let around: Vec<NodeId> = sel.iter().copied().chain(hover).collect();
+                    // Outline mode draws every frame's box, so the hovered layer is measured as is.
+                    let outlines = self.ds().ok().is_some_and(|d| d.view.outlines);
+                    let to = hover.map(|h| leaf.filter(|_| !outlines).map_or(h, |l| measure_target(&doc, h, l, &sel)));
+                    let around: Vec<NodeId> = sel.iter().copied().chain(to).collect();
                     let what = hover.filter(|_| ev.alt && ev.shift).and_then(|t| padding_frame(&doc, t)).map(Hover::Padding).or_else(|| {
                         if sel.is_empty() {
                             return None;
                         }
                         let guide = guide_at(&doc, page, &around, ev.p(), ev.tol() * 4.0).map(|(vertical, at)| Hover::Guide { vertical, at });
-                        guide.or_else(|| hover.or_else(|| parent_of(&doc, page, &sel)).map(Hover::Layer))
+                        guide.or_else(|| to.or_else(|| parent_of(&doc, page, &sel)).map(Hover::Layer))
                     });
                     if let Some(what) = what {
                         let (g, b) = hover_lines(&doc, page, &sel, what);
