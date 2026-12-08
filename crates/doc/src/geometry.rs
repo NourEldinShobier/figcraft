@@ -242,16 +242,22 @@ fn in_overlay(doc: &Document, c: NodeId, leaf: NodeId) -> bool {
         .is_some_and(|a| stacked(doc, a))
 }
 
-/// Whether `id` is a stacked overlay: a [`see_through`] frame whose box covers the nearest layer
-/// holding it that isn't a group, like the parts of a window or screens laid over each other.
+/// Whether `id` is a stacked overlay: a [`see_through`] frame whose box covers its [`holder`],
+/// like the parts of a window or screens laid over each other. A frame held by the page (through
+/// groups) never is: the page has no box, only what is on it.
 pub fn stacked(doc: &Document, id: NodeId) -> bool {
     let Some(n) = doc.node(id) else { return false };
-    let holder = doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|p| !matches!(p.kind, NodeKind::Group)));
+    let holder = holder(doc, id).filter(|h| !doc.node(*h).is_some_and(|p| p.is_page()));
     see_through(doc, n)
         && match (doc.world_bounds(id), holder.and_then(|h| doc.world_bounds(h))) {
             (Some(b), Some(p)) => b.x0 <= p.x0 + 0.5 && b.y0 <= p.y0 + 0.5 && b.x1 >= p.x1 - 0.5 && b.y1 >= p.y1 - 0.5,
             _ => false,
         }
+}
+
+/// The nearest layer holding `id` that isn't a group.
+pub fn holder(doc: &Document, id: NodeId) -> Option<NodeId> {
+    doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|p| !matches!(p.kind, NodeKind::Group)))
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
@@ -390,8 +396,9 @@ fn hit_rec(
     let own = in_result == Some(true)
         || hits_self(doc, id, n, pt, tol, outline, opts, image)
         || also.is_some_and(|a| a.bounds) && on_box_edge(doc, id, n, pt, tol);
-    // Outline mode keeps plain topmost-first picking: every hit counts as content there.
-    let content = own && (outline || !see_through(doc, n));
+    // Outline mode keeps plain topmost-first picking: every hit counts as content there. Only a
+    // stacked overlay's empty box gives way; a smaller unfilled frame covers by its box.
+    let content = own && (outline || !see_through(doc, n) || !stacked(doc, id));
     match kid {
         // A child's empty box still takes the pick over this layer, as before.
         Some((k, _)) => Some((k, content)),

@@ -110,10 +110,16 @@ impl Session {
         let in_selected = |t: NodeId| sel.iter().any(|s| *s != t && doc.is_ancestor(*s, t));
         // With Cmd/Ctrl, a selected nested frame the deep pick went through here (no fill under the
         // pointer, see `HitOpts::deep`) isn't pressed on: the layer under it is the pick, as when
-        // the frame isn't selected. Without it, the same goes for a selected unfilled frame whose
-        // empty box gave way to a lower overlay's layer (see `figcraft_doc::geometry::stacked`).
+        // the frame isn't selected. Without it, the same goes for a selected stacked overlay whose
+        // empty box gave way to a layer in a lower overlay of the same stack (see
+        // `figcraft_doc::geometry::stacked`).
+        let in_lower_overlay = |s: NodeId| {
+            use figcraft_doc::geometry::{holder, stacked};
+            let in_stack = |a: &NodeId| *a != s && stacked(&doc, *a) && holder(&doc, *a) == holder(&doc, s);
+            stacked(&doc, s) && in_own_box(s) && hit.is_some_and(|h| in_stack(&h) || doc.ancestors(h).iter().any(in_stack))
+        };
         let passed_through = |s: NodeId| {
-            doc.node(s).is_some_and(|n| n.kind.is_frame_like() && (ev.cmd || figcraft_doc::geometry::see_through(&doc, n)))
+            (if ev.cmd { doc.node(s).is_some_and(|n| n.kind.is_frame_like()) } else { in_lower_overlay(s) })
                 && !hit.is_some_and(|h| h == s || doc.is_ancestor(s, h))
         };
         let behind_sel = |t: Option<NodeId>| match t {

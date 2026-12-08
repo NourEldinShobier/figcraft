@@ -400,3 +400,82 @@ fn a_click_on_a_lower_overlay_leaves_the_selected_top_overlay() {
     click(&mut s, c.x, c.y, 0.0, 1.0);
     assert_eq!(s.selection(), vec![lower], "and a click selects it");
 }
+
+fn drag(s: &mut Session, (x, y): (f64, f64)) {
+    send(s, PointerKind::Down, x, y, 1.0);
+    send(s, PointerKind::Move, x + 20.0, y + 20.0, 1.0);
+    send(s, PointerKind::Up, x + 20.0, y + 20.0, 1.0);
+}
+
+/// Unfilled cards that aren't stacked overlays keep the press for the selection: in the gap
+/// between two selected ones, a drag moves them, not the frame under the pointer.
+#[test]
+fn a_press_between_selected_unfilled_cards_drags_them() {
+    let left = |s: &Session, id: NodeId| origin(s, id).0;
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let p = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300, "parent": b}))["id"]).unwrap();
+    let cards: Vec<NodeId> = [20.0, 200.0]
+        .into_iter()
+        .map(|x| {
+            let c = unfilled(&mut s, p, x, 100.0, 100.0);
+            rect_in(&mut s, 10.0, Some(c));
+            c
+        })
+        .collect();
+    ex(&mut s, "select.set", json!({"ids": cards}));
+    let (card0, p0) = (left(&s, cards[0]), left(&s, p));
+    drag(&mut s, (160.0, 50.0));
+    assert!(left(&s, cards[0]) > card0, "the selected cards move");
+    assert_eq!(left(&s, p), p0, "the frame under the gap stays");
+}
+
+/// A selected unfilled card reaching past its clipping parent is dragged from its clipped-off part.
+#[test]
+fn a_press_on_a_selected_cards_clipped_off_part_drags_it() {
+    let left = |s: &Session, id: NodeId| origin(s, id).0;
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let p = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "parent": b}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": p, "props": {"clip": true}}));
+    let card = unfilled(&mut s, p, 150.0, 100.0, 100.0);
+    rect_in(&mut s, 10.0, Some(card));
+    ex(&mut s, "select.set", json!({"ids": [card]}));
+    let card0 = left(&s, card);
+    drag(&mut s, (225.0, 50.0));
+    assert!(left(&s, card) > card0, "the selected card moves from its clipped-off part");
+}
+
+/// A small unfilled frame above full-size stacked overlays covers what they draw under its box,
+/// as a tooltip over a screen does.
+#[test]
+fn a_small_unfilled_frame_covers_a_lower_stacked_overlay() {
+    let mut s = Session::new();
+    let b = board(&mut s);
+    let lower = unfilled(&mut s, b, 0.0, 400.0, 300.0);
+    let r = rect_in(&mut s, 60.0, Some(lower));
+    let tooltip = unfilled(&mut s, b, 0.0, 200.0, 100.0);
+    rect_in(&mut s, 150.0, Some(tooltip));
+    let c = s.doc().unwrap().world_bounds(r).unwrap().center();
+    click(&mut s, c.x, c.y, 0.0, 1.0);
+    assert_eq!(s.selection(), vec![tooltip], "the tooltip's box takes the click");
+}
+
+/// Frames in groups straight on the page aren't stacked overlays, however much of the page they
+/// cover: the upper one's empty box takes the click, as a top-level frame's does.
+#[test]
+fn unfilled_frames_in_page_groups_cover_each_other() {
+    let mut s = Session::new();
+    let mut groups = Vec::new();
+    let mut rects = Vec::new();
+    for x in [60.0, 200.0] {
+        let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap();
+        ex(&mut s, "node.set", json!({"id": f, "props": {"fills": [], "clip": false}}));
+        rects.push(rect_in(&mut s, x, Some(f)));
+        groups.push(group_of(&mut s, &[f]));
+    }
+    ex(&mut s, "select.none", json!({}));
+    let c = s.doc().unwrap().world_bounds(rects[0]).unwrap().center();
+    click(&mut s, c.x, c.y, 0.0, 1.0);
+    assert_eq!(s.selection(), vec![groups[1]], "the upper group's frame covers the lower one");
+}
