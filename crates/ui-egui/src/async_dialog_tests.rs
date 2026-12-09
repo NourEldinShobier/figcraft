@@ -4,6 +4,21 @@ use figcraft_engine::Session;
 
 use crate::{ContentsFuture, DialogFuture, FigApp, Services};
 
+/// The frames the card is on screen before the queued files open, and the reading on workers.
+fn open_pending(app: &mut FigApp) {
+    let ctx = crate::framework::headless_context();
+    for _ in 0..4000 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::pending_open::pending_opens(app, ui.ctx());
+            crate::opening::poll(app, ui.ctx());
+        });
+        if app.opening.is_empty() && app.ui.pending_opens.is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 struct OpenFile(PathBuf);
 
 impl Services for OpenFile {
@@ -27,6 +42,9 @@ fn open_dialog_finishes_after_the_async_picker_returns() {
     assert!(app.session.docs.is_empty(), "opening waits for the picker result");
 
     app.poll_dialog(&egui::Context::default());
+    assert!(app.session.docs.is_empty(), "the picked file waits behind the progress card");
+    assert_eq!(app.ui.pending_opens.len(), 1);
+    open_pending(&mut app);
     assert_eq!(app.session.docs.len(), 1);
     assert_eq!(app.session.docs[0].path.as_deref(), Some(path.to_string_lossy().as_ref()));
     assert!(!app.ui.home);
@@ -129,6 +147,8 @@ fn open_dialog_opens_picked_contents_as_a_new_unsaved_document() {
     app.open_dialog();
     assert!(app.session.docs.is_empty(), "opening waits for the picker result");
     app.poll_dialog(&egui::Context::default());
+    assert!(app.session.docs.is_empty(), "the picked file waits behind the progress card");
+    open_pending(&mut app);
     assert_eq!(app.session.docs.len(), 1);
     assert_eq!(app.session.docs[0].path, None, "no path to save over");
     assert_eq!(app.session.docs[0].doc.name, "Picked");

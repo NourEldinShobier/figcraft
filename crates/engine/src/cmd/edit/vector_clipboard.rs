@@ -165,11 +165,11 @@ pub(super) fn cut_selection(s: &mut Session, sel: EditSelection) -> Result<Value
 pub fn clipboard_svg(s: &Session) -> Option<String> {
     let mut scratch = Document::new("Clipboard");
     let page = scratch.current_page?;
-    for (k, v) in &s.clipboard.images {
+    for (k, v) in s.clipboard.images.iter() {
         scratch.images.insert(k.clone(), v.clone());
     }
     let mut ids = Vec::new();
-    for (root, nodes) in &s.clipboard.nodes {
+    for (root, nodes) in s.clipboard.nodes.iter() {
         let map: BTreeMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, scratch.alloc_id())).collect();
         ids.push(scratch.paste_nodes(nodes, &map, *root, page, None).ok()?);
     }
@@ -250,7 +250,7 @@ pub(super) fn paste_into_vector(s: &mut Session, p: &Value) -> Result<Value> {
     let to_local = live.world_transform(target).inverse() * shift;
     let mut pieces = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
-    for (_, nodes) in &clip.nodes {
+    for (_, nodes) in clip.nodes.iter() {
         let Some(root) = nodes.first() else { continue };
         match outline_network(source, root).and_then(|net| placed(net, to_local * root.transform)) {
             Some(net) => pieces.push(net),

@@ -195,6 +195,8 @@ pub struct Session {
     pub(crate) rolling_back: bool,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// Files decoded on a worker for the `file.open` that follows ([`Session::preload`]).
+    pub(crate) preloaded: Vec<cmd::file::Preloaded>,
 }
 
 impl Default for Session {
@@ -726,6 +728,8 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod read_revision_tests;
 #[cfg(test)]
 mod reopen_tests;
 #[cfg(test)]

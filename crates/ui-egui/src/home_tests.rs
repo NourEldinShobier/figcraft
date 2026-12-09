@@ -658,6 +658,7 @@ fn dropping_a_native_file_on_the_home_screen_opens_it() {
     assert!(u.app.session.docs.is_empty(), "the card is drawn first");
     assert_eq!(u.app.inspect()["pendingOpens"], 1);
     u.frame(vec![]);
+    u.settle_opens();
     assert!(u.app.ui.pending_opens.is_empty());
     assert_eq!(u.app.session.docs.len(), 1);
     assert_eq!(u.app.session.docs[0].path.as_deref(), Some(path.to_string_lossy().as_ref()));
@@ -717,6 +718,7 @@ fn dropping_a_document_on_canvas_opens_it_as_a_new_file() {
     let s = flat(&u.frame_output(vec![]).shapes);
     assert!(has_text(&s, "Opening as a new file"), "the card says so too");
     u.frame(vec![]);
+    u.settle_opens();
     assert!(u.app.ui.pending_opens.is_empty());
     assert_eq!(u.app.session.docs.len(), 2, "a tab of its own");
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(path.to_string_lossy().as_ref()), "in front");

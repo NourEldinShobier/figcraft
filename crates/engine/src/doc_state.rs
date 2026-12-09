@@ -3,6 +3,12 @@ use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// How many deep document comparisons this thread made (tests count the cost).
+    pub(crate) static DEEP_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -134,6 +140,9 @@ pub struct DocState {
     /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
     /// user was told (transient, never saved).
     pub(crate) disk_conflict: Option<library::Stamp>,
+    /// The last deep comparison of the document with its saved copy: the file's stamp and the
+    /// revision it was made at, and whether they differed (transient, never saved).
+    pub(crate) compared: Option<(library::Stamp, u64, bool)>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
     /// The stamp each edited image file had when FigCraft last wrote it (not saved).
@@ -214,6 +223,7 @@ impl DocState {
             last_touched: None,
             refresh_failure: None,
             disk_conflict: None,
+            compared: None,
             image_edits: Vec::new(),
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
@@ -372,6 +382,21 @@ impl DocState {
             self.history.undo.remove(0);
         }
         self.history.redo.clear();
+    }
+
+    /// Whether the document's contents differ from the saved ones. The deep comparison runs once per
+    /// disk `stamp` and revision; the result to remember (when it ran) comes back with the answer.
+    pub(crate) fn differs_from_saved(&self, stamp: &library::Stamp) -> (bool, Option<(library::Stamp, u64, bool)>) {
+        if let Some((at, revision, differs)) = &self.compared
+            && at == stamp
+            && *revision == self.revision
+        {
+            return (*differs, None);
+        }
+        #[cfg(test)]
+        DEEP_COMPARES.with(|c| c.set(c.get() + 1));
+        let differs = self.doc != self.saved_doc;
+        (differs, Some((stamp.clone(), self.revision, differs)))
     }
 
     pub fn is_dirty(&self) -> bool {

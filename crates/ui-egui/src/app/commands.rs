@@ -18,10 +18,10 @@ impl FigApp {
 
     fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
-        if Self::joins_auto_save(id) {
+        if self.joins_auto_save(id, params) {
             self.finish_auto_saves();
         }
-        let r = self.session.execute(id, params);
+        let r = self.session.execute(id, &self.refresh_params(id, params));
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
         self.handle_ui_requests();
         self.invalidate_synthetic_copy(layers_generation);
@@ -78,16 +78,22 @@ impl FigApp {
     /// [`run`](Self::run) for something the user did (a dialog, a drop, a paste, a recent file):
     /// a file it imports shows its import report. Programmatic calls use `run` and never open one.
     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
+        self.run_user_reporting(id, params).ok()
+    }
+
+    /// [`run_user`](Self::run_user) that also says why it failed (the text it showed, or would have
+    /// shown on the retry card), for a caller that answers someone else with it.
+    pub(crate) fn run_user_reporting(&mut self, id: &str, params: Value) -> Result<Value, String> {
         match self.run_command(id, &params) {
             Ok(result) => {
                 self.user_ran(id, params, &result);
-                Some(result)
+                Ok(result)
             }
             Err(error) => {
                 if !matches!(&error, figcraft_engine::EngineError::FigImportBudget(_)) || !import_report::offer_retry(self, id, params, false) {
                     self.failed(id, &error);
                 }
-                None
+                Err(error.to_string())
             }
         }
     }

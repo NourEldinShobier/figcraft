@@ -1,4 +1,5 @@
-//! Off-UI-thread workers for slow control-channel and save operations (`file.save` and `ui.render`).
+//! Off-UI-thread workers for slow control-channel and save operations (`file.save` and `ui.render`;
+//! `file.open` is in [`crate::opening`]).
 //!
 //! Snapshotting `Arc<Document>` / `PreparedNativeSave` on the UI thread takes microseconds; moving
 //! PNG rasterization, base64 encoding, thumbnail rendering, and ZIP compression onto dedicated
@@ -163,6 +164,9 @@ pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -
     }
     if is_save(&r) {
         return dispatch_save(app, ctx, r);
+    }
+    if crate::opening::is_open(&r) {
+        return crate::opening::dispatch(app, ctx, r);
     }
     Some(r)
 }

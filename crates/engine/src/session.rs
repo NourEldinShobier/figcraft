@@ -10,7 +10,7 @@ use super::{
 mod access;
 pub use access::Forward;
 mod exec;
-mod generic;
+pub(crate) mod generic;
 #[cfg(test)]
 pub(crate) use exec::finite_check_candidates;
 mod new;

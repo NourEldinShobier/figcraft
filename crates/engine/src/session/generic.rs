@@ -26,7 +26,7 @@ fn takes_own(id: &str, key: &str) -> bool {
 }
 
 /// Whether `params` hold a generic parameter that command `id` doesn't take itself.
-pub(super) fn has_generic(id: &str, params: &Value) -> bool {
+pub(crate) fn has_generic(id: &str, params: &Value) -> bool {
     params.as_object().is_some_and(|o| GENERIC.iter().any(|k| o.contains_key(*k) && !takes_own(id, k)))
 }
 

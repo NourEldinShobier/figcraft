@@ -41,11 +41,11 @@ pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path};
 #[cfg(test)]
 pub(crate) use load::{installed_family, load_fig, sketch_line};
 pub(crate) use load::{load_fig_pasted, read_capped, recovered, recovered_from, variables_param, write};
-pub use open::MAX_RECENT;
 pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
 pub(crate) use open::open;
+pub use open::{LoadJob, MAX_RECENT, Preloaded, same_open_file};
 use open::{import, open_recent, refresh, revert};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -200,7 +200,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.refresh",
             "Refresh saved files",
-            "{automatic? (false: retry immediately; true: failed replacements wait 30 seconds)}  reload externally changed native files with no local edits, previews, branch tabs or live session; keeps tab identity and view; returns {refreshed: [document uid], errors: [message], conflicts: [message] (files another app saved while their tab has unsaved edits, left unloaded)}",
+            "{automatic? (false: retry immediately; true: failed replacements wait 30 seconds), skip? (document uids to leave alone: tabs being auto-saved)}  reload externally changed native files with no local edits, previews, branch tabs or live session; keeps tab identity and view; returns {refreshed: [document uid], errors: [message], conflicts: [message] (files another app saved while their tab has unsaved edits, left unloaded)}",
             false,
             refresh
         ),
@@ -519,6 +519,10 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+#[cfg(test)]
+mod open_job_tests;
+#[cfg(test)]
+mod open_same_file_tests;
 #[cfg(test)]
 mod tab_order_tests;
 

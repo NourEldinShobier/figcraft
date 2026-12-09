@@ -355,6 +355,22 @@ fn cjk_names_are_looked_for_in_edits_not_on_every_pan() {
     assert_eq!(h.app.cjk_needed(&ctx, 0), crate::cjk::HANGUL);
 }
 
+#[test]
+fn cjk_names_of_a_file_are_not_read_again_when_its_tab_comes_back() {
+    let mut s = Session::new();
+    let a = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("node.set", &json!({"id": a, "name": "中文"})).unwrap();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let mut h = Harness::new(s);
+    let ctx = h.ctx.clone();
+    h.app.session.active = 0;
+    assert_eq!(h.app.cjk_needed(&ctx, 0), crate::cjk::HAN, "the first look reads every name");
+    h.app.session.active = 1;
+    h.app.cjk_needed(&ctx, 0);
+    h.app.session.active = 0;
+    assert_eq!(h.app.cjk_needed(&ctx, 0), 0, "the same version of the file is not read again");
+}
+
 /// #1673: the UI runs a queued request only if the transport hasn't given up on it, and marks it
 /// started first, so a timeout can tell "not applied" from "still running". Both from a frame and
 /// from a hidden window's logic pass.
@@ -647,6 +663,65 @@ fn a_revert_during_an_auto_save_leaves_no_false_conflict() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Opening another file does not wait for an auto-save of a different one (the open would block the
+/// window on the write); reading the autosaved file again does, so its stamp is the written one.
+#[test]
+fn an_open_waits_for_an_auto_save_only_of_the_same_file() {
+    let (mut h, dir, gate) = auto_save_due("open");
+    let other = dir.join("other.figcraft").to_string_lossy().to_string();
+    Session::new().execute("file.save", &json!({"path": other})).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = gate.lock();
+        let _ = ready_tx.send(());
+        // Released on request; the timeout only keeps a failing run from hanging.
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    ready_rx.recv().unwrap();
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    start_auto_save(&mut h);
+    let opened = h.app.run("file.open", json!({"path": other}));
+    assert!(opened.is_some(), "the other file opened");
+    assert_eq!(h.app.ui.auto_saving.len(), 1, "the open did not wait for the auto-save of another file");
+    // Reading the autosaved file again joins its write first.
+    let _ = release_tx.send(());
+    h.app.run("file.open", json!({"path": dir.join("auto.figcraft").to_string_lossy(), "reload": true}));
+    assert!(h.app.ui.auto_saving.is_empty(), "the auto-save of that file was recorded first");
+    holder.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file watcher's refresh while an auto-save is being written leaves that tab alone: the file
+/// has moved on before the write is recorded, which is not another app's save.
+#[test]
+fn a_refresh_during_an_auto_save_reports_no_conflict_for_our_own_write() {
+    let (mut h, dir, gate) = auto_save_due("refresh");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = gate.lock();
+        let _ = ready_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    ready_rx.recv().unwrap();
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    start_auto_save(&mut h);
+    // The file's stamp moves while the tab is still dirty and the write is not recorded.
+    let mut elsewhere = Session::empty();
+    let path = dir.join("auto.figcraft").to_string_lossy().into_owned();
+    elsewhere.execute("file.open", &json!({"path": path})).unwrap();
+    elsewhere.execute("page.rename", &json!({"name": "Written meanwhile"})).unwrap();
+    elsewhere.execute("file.save", &json!({})).unwrap();
+    let result = h.app.run("file.refresh", json!({"automatic": true})).unwrap();
+    assert_eq!(result["conflicts"], json!([]), "nothing is reported for the tab being auto-saved");
+    assert_eq!(h.app.ui.auto_saving.len(), 1, "and the refresh did not wait for the write");
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    h.app.finish_auto_saves();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An explicit save being written and an auto-save would race to the same file: the auto-save
 /// starts only once the explicit one is done.
 #[test]
@@ -759,4 +834,14 @@ fn auto_save_says_when_the_font_record_may_be_incomplete() {
     let toast = h.app.ui.toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
     assert!(toast.contains("font record"), "{toast:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_command_without_auto_saves_to_skip_is_passed_on_without_a_copy() {
+    let app = FigApp::new(Session::new(), Box::new(NoServices));
+    let big = json!({"data": "x".repeat(1 << 20)});
+    for id in ["file.open", "file.refresh"] {
+        let params = app.refresh_params(id, &big);
+        assert!(matches!(params, std::borrow::Cow::Borrowed(p) if std::ptr::eq(p, &big)), "{id} runs on the caller's own params");
+    }
 }

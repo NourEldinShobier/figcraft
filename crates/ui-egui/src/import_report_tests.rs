@@ -182,6 +182,7 @@ fn a_dropped_file_shows_its_report_once_it_opens() {
     for _ in 0..6 {
         u.frame(vec![]);
     }
+    u.settle_opens();
     std::fs::remove_file(&path).unwrap();
     let report = u.app.ui.import_report.as_ref().expect("the dropped file's report");
     assert_eq!(report.uid, u.app.session.ds().unwrap().uid);

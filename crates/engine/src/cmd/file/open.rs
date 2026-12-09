@@ -65,6 +65,143 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"files": files}))
 }
 
+/// Whether the open tab's file `tab` is `path`. A file keeps its name through a `..` or a short-name
+/// alias of its folder, so a tab with another name is looked up on disk only when its name can differ
+/// for the same file ([`may_be_renamed`]): two opens per tab otherwise, slow on a network drive.
+fn is_that_file(tab: &str, path: &str) -> bool {
+    let name = |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_ascii_lowercase());
+    (name(tab) == name(path) || may_be_renamed(tab) || may_be_renamed(path)) && crate::file_access::same_file(tab, path)
+}
+
+/// Whether the file at `path` can be reached by a name that shares nothing with this one: it is a
+/// link, or has a short name (`DESIGN~1.FIG`) or letters ASCII doesn't fold (`É` and `é`).
+/// shortcut: a hard link with an unrelated name isn't recognised; that needs a file id per tab.
+fn may_be_renamed(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    !name.is_ascii() || name.contains('~') || crate::file_access::link_metadata(p).is_ok_and(|m| m.is_symlink())
+}
+
+/// The tab that has `path` open (also through a path alias).
+fn tab_for(s: &Session, path: &str) -> Option<usize> {
+    s.docs.iter().position(|d| d.path.as_deref().is_some_and(|tab| is_that_file(tab, path)))
+}
+
+/// Whether `a` and `b` name the same file (the check `file.open` makes against its tabs).
+pub fn same_open_file(a: &str, b: &str) -> bool {
+    a == b || is_that_file(a, b)
+}
+
+/// A file to read from disk and decode: everything `file.open` does to a new path before a tab
+/// exists. It owns what it needs, so it runs on any thread ([`LoadJob::run`]) while the window keeps
+/// drawing; the tab is made afterwards by `file.open` itself, from [`Session::preload`].
+pub struct LoadJob {
+    path: String,
+    variables: Option<Value>,
+    higher: bool,
+    /// The file access roots of the call that asked: the worker reads under them.
+    roots: Option<Arc<crate::file_access::Roots>>,
+}
+
+/// A decoded file, ready to become a tab: the document, and what `file.open` says about it.
+pub struct Opened {
+    path: String,
+    ds: DocState,
+    summary: Value,
+    issues: Vec<String>,
+    /// What the app tells the user about a file that lost something while opening.
+    message: Option<String>,
+    warnings: bool,
+    retryable: bool,
+}
+
+/// What a [`LoadJob`] made, errors included: `file.open` for the same path returns exactly it.
+pub struct Preloaded {
+    path: String,
+    result: Result<Opened>,
+}
+
+impl Preloaded {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl LoadJob {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Read and decode the file on this thread, under the roots of the call that asked. A panic is
+    /// an error, so a load handed to a worker always ends in a result.
+    pub fn run(self) -> Preloaded {
+        let path = self.path.clone();
+        let roots = self.roots.clone();
+        let result = crate::file_access::confined(roots.as_ref(), || crate::guard::run("file.open", || self.decode()));
+        Preloaded { path, result }
+    }
+
+    fn decode(self) -> Result<Opened> {
+        let path = self.path;
+        // Stamped before reading: a change made during the read makes the next save refuse.
+        let on_disk = crate::library::stat(&path).ok();
+        let (loaded, rest, retryable) = load_path_with_budget(&path, self.variables.as_ref(), self.higher)?;
+        let native = !rest && matches!(ext(&path).as_str(), "figcraft" | "json");
+        let warnings = rest || matches!(ext(&path).as_str(), "svg" | "penpot");
+        // A native file that lost something (a damaged image, say): the app says so, not only the result.
+        let message = ((native || warnings) && !loaded.issues.is_empty()).then(|| match loaded.issues.as_slice() {
+            [one] => format!("{}: {one}", file_stem(&path)),
+            more => format!("{}: {} problems were repaired or left out while opening it, e.g. {}", file_stem(&path), more.len(), more[0]),
+        });
+        let summary = import_summary(&loaded.doc);
+        let images_left_out = if native { loaded.images_past_budget } else { 0 };
+        let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
+            .with_versions(loaded.versions)
+            .with_branches(loaded.branches)
+            .with_images_left_in_file(&path, images_left_out);
+        ds.on_disk = on_disk.filter(|_| native);
+        Ok(Opened { path, ds, summary, issues: loaded.issues, message, warnings, retryable })
+    }
+}
+
+impl Session {
+    /// The decoding `file.open` with `p` would do for a file that is not open yet, to run on a
+    /// worker ([`LoadJob::run`]) and hand back through [`Session::preload`]. `None` when the call
+    /// has nothing to decode (the file is open already, comes as `data`, or is a dry run): run it as it is. Does
+    /// the cheap checks `file.open` makes first, so a path that isn't allowed fails here.
+    pub fn open_job(&self, p: &Value) -> Result<Option<LoadJob>> {
+        let variables = variables_param("file.open", p, false)?;
+        let Some(path) = string(p, "path") else { return Ok(None) };
+        // A dry run, a `where` and the like are the command's to handle: it runs as it is.
+        if crate::session::generic::has_generic("file.open", p) {
+            return Ok(None);
+        }
+        crate::file_access::allow(&path, crate::file_access::Access::Read)?;
+        if tab_for(self, &path).is_some() {
+            return Ok(None);
+        }
+        let higher = boolean(p, "higherFigLimits").unwrap_or(false);
+        Ok(Some(LoadJob { path, variables, higher, roots: crate::file_access::current() }))
+    }
+
+    /// Keep a decoded file for the next `file.open` of its path, which uses it instead of reading
+    /// the file again (once).
+    pub fn preload(&mut self, done: Preloaded) {
+        self.preloaded.retain(|p| p.path != done.path);
+        self.preloaded.push(done);
+    }
+
+    /// Forget what [`Session::preload`] kept for `path` and `file.open` didn't take.
+    pub fn drop_preloaded(&mut self, path: &str) {
+        self.preloaded.retain(|p| p.path != path);
+    }
+
+    fn take_preloaded(&mut self, path: &str) -> Option<Result<Opened>> {
+        let i = self.preloaded.iter().position(|p| p.path == path)?;
+        Some(self.preloaded.remove(i).result)
+    }
+}
+
 pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let variables = variables_param("file.open", p, false)?;
     // false: the tab the person is looking at stays the active one. Without `activate`, a person's
@@ -79,7 +216,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     crate::file_access::allow(&path, crate::file_access::Access::Read)?;
     // Already open (also through a path alias): switch to it, and say when the file changed on
     // disk since this tab read or saved it (`stale`), or read it again (`reload`).
-    if let Some(i) = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
+    if let Some(i) = tab_for(s, &path) {
         let previous = s.ds().ok().map(|d| d.uid);
         // The checks and `revert` work on the active tab: it is this one while they run.
         s.active = i;
@@ -110,33 +247,27 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         back(s);
         return Ok(json!({"index": i, "id": id, "reloaded": true}));
     }
-    // Stamped before reading: a change made during the read makes the next save refuse.
-    let on_disk = crate::library::stat(&path).ok();
-    let (loaded, rest, retryable) = load_path_with_budget(&path, variables.as_ref(), boolean(p, "higherFigLimits").unwrap_or(false))?;
-    remember(s, &path);
-    let native = !rest && matches!(ext(&path).as_str(), "figcraft" | "json");
-    let warnings = rest || matches!(ext(&path).as_str(), "svg" | "penpot");
-    // A native file that lost something (a damaged image, say): the app says so, not only the result.
-    if (native || warnings) && !loaded.issues.is_empty() {
-        s.message = Some(match loaded.issues.as_slice() {
-            [one] => format!("{}: {one}", file_stem(&path)),
-            more => format!("{}: {} problems were repaired or left out while opening it, e.g. {}", file_stem(&path), more.len(), more[0]),
-        });
+    // Decoded already (on a worker) when the app asked for it ahead; else here.
+    let opened = match s.take_preloaded(&path) {
+        Some(done) => done?,
+        None => LoadJob { path, variables, higher: boolean(p, "higherFigLimits").unwrap_or(false), roots: None }.decode()?,
+    };
+    Ok(finish_open(s, opened, activate))
+}
+
+/// Put a decoded file in a tab of its own.
+fn finish_open(s: &mut Session, o: Opened, activate: bool) -> Value {
+    remember(s, &o.path);
+    if o.message.is_some() {
+        s.message = o.message;
     }
-    let summary = import_summary(&loaded.doc);
-    let images_left_out = if native { loaded.images_past_budget } else { 0 };
-    let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
-        .with_versions(loaded.versions)
-        .with_branches(loaded.branches)
-        .with_images_left_in_file(&path, images_left_out);
-    ds.on_disk = on_disk.filter(|_| native);
-    let mut out = push_tab(s, ds, activate);
-    out["summary"] = summary;
-    out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
-    if retryable {
+    let mut out = push_tab(s, o.ds, activate);
+    out["summary"] = o.summary;
+    out[if o.warnings { "warnings" } else { "repairs" }] = json!(o.issues);
+    if o.retryable {
         out["retryWithHigherFigLimits"] = json!(true);
     }
-    Ok(out)
+    out
 }
 
 /// Add `ds` as the last tab; it becomes the active one unless `activate` is false and another tab
@@ -181,8 +312,15 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     let mut conflicts = Vec::new();
     let mut conflict_messages = Vec::new();
     let mut new_conflicts = Vec::new();
+    let mut compared = Vec::new();
+    // Tabs whose auto-save is being written: the file's stamp moves under them before the app has
+    // recorded it, so it is not another app's save, and they are looked at on the next refresh.
+    let skip: Vec<u64> = p.get("skip").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     for i in 0..s.docs.len() {
         let Some(ds) = s.docs.get(i) else { continue };
+        if skip.contains(&ds.uid) {
+            continue;
+        }
         let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
             failures.push((i, None));
             continue;
@@ -208,7 +346,12 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
         // Undo/normalisation can copy the saved document without changing its contents.
-        let edited = ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc);
+        let edited = ds.is_dirty()
+            && (ds.versions_changed || {
+                let (differs, remember) = ds.differs_from_saved(&stamp);
+                compared.extend(remember.map(|r| (i, r)));
+                differs
+            });
         if edited {
             // Both versions stand: say so, rather than letting a later save be the first notice.
             let message = format!(
@@ -287,6 +430,11 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     for (i, failure) in failures {
         if let Some(slot) = s.docs.get_mut(i) {
             slot.refresh_failure = failure;
+        }
+    }
+    for (i, remember) in compared {
+        if let Some(slot) = s.docs.get_mut(i) {
+            slot.compared = Some(remember);
         }
     }
     for (i, conflict) in conflicts {

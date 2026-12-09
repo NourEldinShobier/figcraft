@@ -36,7 +36,7 @@ impl FigApp {
             worker: None,
             fonts_installed: false,
             script_fonts: None,
-            cjk_checked: None,
+            cjk_checked: Default::default(),
             language: None,
             field_focus: false,
             panels_unsaved: false,
@@ -44,6 +44,8 @@ impl FigApp {
             control_budget: crate::control::FRAME_BUDGET,
             #[cfg(not(target_arch = "wasm32"))]
             async_control: crate::control_async::AsyncControl::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            opening: crate::opening::Opening::default(),
             #[cfg(not(target_arch = "wasm32"))]
             chat: crate::chat::Chat::default(),
             control_waits: Default::default(),

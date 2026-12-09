@@ -83,6 +83,39 @@ impl CommandSpec {
     }
 }
 
+/// Commands an agent runs only to read: when one leaves the document, selection and page as they
+/// were, it does not bump the revision (the key of the auto-save debounce, the disk refresh and the
+/// panel caches), so a polling agent can't hold those back.
+pub const READ_ONLY: &[&str] = &[
+    "node.get",
+    "node.find",
+    "node.resolveKey",
+    "inspect.overflow",
+    "inspect.summary",
+    "inspect.lintIcons",
+    "inspect.designContext",
+    "inspect.componentCode",
+    "inspect.compare",
+    "family.find",
+    "history.list",
+    "text.extract",
+    "selection.context",
+    "lint.layout",
+    "lint.tokens",
+    "library.guidelines",
+    "variable.exportTokens",
+    "version.list",
+    "file.exportLayers",
+    "file.exportMany",
+    "file.exportAssets",
+    "file.exportSource",
+    "export.assets",
+    "doc.diff",
+    "codeConnect.list",
+    "codeConnect.export",
+    "board.read",
+];
+
 /// Define a command spec: `spec!(id, label, params_doc, history, run)`.
 #[macro_export]
 macro_rules! spec {

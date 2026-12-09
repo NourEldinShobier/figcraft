@@ -113,8 +113,12 @@ pub(crate) fn claim(cmd: &str, doc: &mut Document, id: NodeId, key: Option<&str>
 /// After a command: keys stay unique. A copy (a layer that did not exist before) whose key another
 /// layer has loses it (duplicates get no key); an existing layer given a taken key fails the command.
 pub(crate) fn enforce_unique(cmd: &str, doc: &mut Arc<Document>, before: &Document) -> Result<()> {
+    // Only the layers the command touched can have got a key: the shared subtrees are skipped.
     let changed: Vec<NodeId> = doc
-        .nodes()
+        .changed_ids(before, usize::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| doc.node_arc(id))
         .filter(|n| n.key().is_some())
         .filter(|n| match before.node_arc(n.id) {
             Some(b) => b.key() != n.key(),

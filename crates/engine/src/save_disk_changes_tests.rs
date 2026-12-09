@@ -454,3 +454,50 @@ fn no_id(mut v: Value) -> Value {
     }
     v
 }
+
+fn deep_compares() -> usize {
+    crate::doc_state::DEEP_COMPARES.with(std::cell::Cell::get)
+}
+
+/// A dirty tab whose file another app changed is compared with its saved copy once per disk stamp
+/// and revision, however often the file watcher refreshes; an edit compares again.
+#[test]
+fn refresh_compares_a_dirty_tab_deeply_once_per_stamp_and_revision() {
+    let path = temp_file("refresh-compare");
+    let mut app = app_and_cli(&path);
+    let before = deep_compares();
+    for _ in 0..3 {
+        let r = app.execute("file.refresh", &json!({})).unwrap();
+        assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(1), "the conflict is still reported");
+    }
+    assert_eq!(deep_compares() - before, 1, "the same stamp and revision are compared once");
+    app.execute("shape.rectangle", &json!({"x": 40, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.execute("file.refresh", &json!({})).unwrap();
+    assert_eq!(deep_compares() - before, 2, "an edit is compared again");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The app names the tabs whose auto-save is being written (`skip`): the file's stamp moves under
+/// them before the app records it, which must not read as another app's save.
+#[test]
+fn refresh_leaves_a_tab_being_auto_saved_alone() {
+    let path = temp_file("refresh-skip");
+    let mut app = app_and_cli(&path);
+    let uid = app.ds().unwrap().uid;
+    let before = deep_compares();
+    let r = app.execute("file.refresh", &json!({"skip": [uid]})).unwrap();
+    assert_eq!(r["conflicts"], json!([]), "no conflict is reported for the skipped tab");
+    assert_eq!(deep_compares(), before, "the skipped tab is not compared");
+    let r = app.execute("file.refresh", &json!({})).unwrap();
+    assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(1), "the next refresh looks at it again");
+    let _ = std::fs::remove_file(&path);
+    // A clean tab is not reloaded while skipped either, and is once it no longer is.
+    let path = temp_file("refresh-skip-clean");
+    let (mut first, mut second) = two_windows(&path);
+    first.execute("page.rename", &json!({"name": "Saved elsewhere"})).unwrap();
+    first.execute("file.save", &json!({})).unwrap();
+    let uid = second.ds().unwrap().uid;
+    assert_eq!(second.execute("file.refresh", &json!({"skip": [uid]})).unwrap()["refreshed"], json!([]));
+    assert_eq!(second.execute("file.refresh", &json!({})).unwrap()["refreshed"], json!([uid]));
+    let _ = std::fs::remove_file(&path);
+}

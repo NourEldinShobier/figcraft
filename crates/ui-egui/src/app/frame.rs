@@ -241,8 +241,10 @@ impl FigApp {
         // Pans and zooms change the revision too: only a new version of the document is looked
         // at, and only the layers it changed (a large file has hundreds of thousands of names).
         let current = self.session.docs.get(self.session.active).filter(|_| !dragging).map(|d| (d.uid, d.doc.clone()));
+        // A closed tab's version is not kept.
+        self.cjk_checked.retain(|uid, _| self.session.docs.iter().any(|d| d.uid == *uid));
         if let Some((uid, doc)) = current {
-            let before = self.cjk_checked.take().filter(|(u, _)| *u == uid).map(|(_, b)| b);
+            let before = self.cjk_checked.remove(&uid);
             if !before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &doc)) {
                 let mut scan = |s: &str| need |= cjk::scripts(s);
                 scan(&doc.name);
@@ -255,7 +257,7 @@ impl FigApp {
                     scan(&m.text);
                 });
             }
-            self.cjk_checked = Some((uid, doc));
+            self.cjk_checked.insert(uid, doc);
         }
         need
     }

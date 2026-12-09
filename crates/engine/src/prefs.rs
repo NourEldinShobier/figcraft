@@ -282,9 +282,10 @@ pub struct DefaultProps {
 /// Clipboard contents (internal; the UI mirrors to the system clipboard).
 #[derive(Clone, Debug, Default)]
 pub struct Clipboard {
-    /// Copied subtrees: (root, nodes) in z-order.
-    pub nodes: Vec<(NodeId, Vec<figcraft_doc::Node>)>,
-    pub images: std::collections::BTreeMap<String, figcraft_doc::ImageData>,
+    /// Copied subtrees: (root, nodes) in z-order. Shared, so the snapshot every command takes to
+    /// restore the clipboard after a failure is a pointer copy, not a copy of the layers.
+    pub nodes: Arc<Vec<(NodeId, Vec<figcraft_doc::Node>)>>,
+    pub images: Arc<std::collections::BTreeMap<String, figcraft_doc::ImageData>>,
     /// Copied properties (Copy properties / Paste properties).
     pub props: Option<Value>,
     /// The file the copied properties came from: their style and variable ids name its styles and
@@ -295,7 +296,7 @@ pub struct Clipboard {
     /// The stroke settings (`weight`, alignment, sides…) copied with a stroke's paint.
     pub stroke: Option<figcraft_doc::StrokeProps>,
     /// The image data the copied paint names, carried so a paste into another file has it.
-    pub paint_images: std::collections::BTreeMap<String, figcraft_doc::ImageData>,
+    pub paint_images: Arc<std::collections::BTreeMap<String, figcraft_doc::ImageData>>,
     /// The file the copied paint came from: a pattern's node id only means anything there.
     pub paint_source_doc: u64,
     /// A copied effect row (`effect.copy`).

@@ -236,6 +236,7 @@ fn double_click(u: &mut Ui, p: Pos2) {
         u.frame(vec![e]);
     }
     u.frame(vec![]);
+    u.settle_opens();
 }
 
 fn press(u: &mut Ui, key: Key) {
@@ -377,6 +378,7 @@ fn tab_reaches_the_cards_named_for_screen_readers_arrows_move_and_enter_opens() 
     assert!(u.app.ui.home, "nothing opened yet");
     press(&mut u, Key::Enter);
     u.frame(vec![]);
+    u.settle_opens();
     assert!(!u.app.ui.home);
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(paths[0].as_str()));
 }
@@ -413,6 +415,8 @@ fn the_context_menu_opens_shows_in_the_folder_and_removes() {
     click_with(&mut u, text_center(&s, "pic"), PointerButton::Secondary);
     let s = flat(&u.frame_output(vec![]).shapes);
     click(&mut u, text_center(&s, "Open"));
+    assert_eq!(u.app.ui.pending_opens.len(), 1, "the file waits behind the progress card");
+    u.settle_opens();
     assert!(!u.app.ui.home);
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(paths[0].as_str()));
 }

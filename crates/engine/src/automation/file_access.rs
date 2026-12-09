@@ -364,6 +364,12 @@ pub(crate) fn within_app_folder(path: &Path, folder: &Path) -> bool {
     matches!((std::fs::canonicalize(path), std::fs::canonicalize(folder)), (Ok(p), Ok(f)) if p.starts_with(&f))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread asked whether two paths are the same file (tests count the cost).
+    pub(crate) static SAME_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `a` and `b` are the same file. Comparing opens both, so while roots confine this thread a
 /// path that resolving would not be allowed to open (on another computer, or a device: see
 /// [`refused_unresolved`]) is never opened. Whether it is the same file can't then be told, and the
@@ -371,6 +377,8 @@ pub(crate) fn within_app_folder(path: &Path, folder: &Path) -> bool {
 /// the guard keeps asking (a path like that can't be written anyway). A local path outside the
 /// roots is compared.
 pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+    #[cfg(test)]
+    SAME_FILE_CALLS.with(|c| c.set(c.get() + 1));
     let (a, b) = (a.as_ref(), b.as_ref());
     if a == b {
         return true;

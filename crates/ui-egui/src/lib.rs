@@ -36,6 +36,8 @@ pub mod live;
 pub mod menus;
 pub mod motion;
 pub mod notices;
+#[cfg(not(target_arch = "wasm32"))]
+mod opening;
 mod packed;
 pub mod pending_open;
 pub mod popover;
@@ -1038,8 +1040,8 @@ pub struct FigApp {
     /// System faces for scripts the built-in fonts lack were added (after the font scan), with
     /// faces for these CJK scripts ([`cjk`]) in this UI language's order.
     script_fonts: Option<(u8, &'static str)>,
-    /// The tab (uid) and document version whose names were last checked for CJK scripts.
-    cjk_checked: Option<(u64, Arc<figcraft_doc::Document>)>,
+    /// For each open tab (uid), the document version whose names were last checked for CJK scripts.
+    cjk_checked: std::collections::HashMap<u64, Arc<figcraft_doc::Document>>,
     /// The language preference the UI strings follow (applied when it changes).
     language: Option<String>,
     /// A field had the keyboard when the last frame ended.
@@ -1054,6 +1056,9 @@ pub struct FigApp {
     /// Off-UI-thread workers for slow control requests (`file.save` and `ui.render`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async_control: control_async::AsyncControl,
+    /// Files being read and decoded on worker threads ([`opening`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) opening: opening::Opening,
     /// The in-app agent's panel: its conversation, the provider settings and the worker thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub chat: chat::Chat,

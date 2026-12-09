@@ -328,7 +328,11 @@ impl Session {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
-        ds.revision += 1;
+        // A read that changed nothing leaves the revision alone (see `cmd::READ_ONLY`).
+        let untouched = cmd::READ_ONLY.contains(&spec.id) && Arc::ptr_eq(&ds.doc, &bdoc) && ds.selection == bsel && ds.page == bpage;
+        if !untouched {
+            ds.revision += 1;
+        }
         // A table cell picked with a click lasts only while the selection stays put.
         if ds.selection != bsel {
             self.tool.table_cell = None;

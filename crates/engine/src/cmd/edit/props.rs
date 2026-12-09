@@ -889,7 +889,7 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
         let pinned = d.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?;
         images.insert(img.image.clone(), pinned);
     }
-    s.clipboard.paint_images = images;
+    s.clipboard.paint_images = std::sync::Arc::new(images);
     s.clipboard.paint_source_doc = s.ds()?.uid;
     s.clipboard.paint = Some((fills, paint.clone()));
     s.clipboard.stroke = stroke;

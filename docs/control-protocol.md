@@ -172,6 +172,14 @@ as the user (the name from Preferences). An agent's `file.open` without `activat
 behind the tab in front (`activate: false`); the user's `file.open` switches to it. `activate`,
 when given, wins.
 
+A `file.open` of a file that is not open yet reads and decodes it on a worker thread, so the window
+keeps drawing, and is answered once the file is open (the same reply as ever); a call that waits
+past the transport's timeout means the file is still opening, and `ui.inspect` lists it under
+`opening`. Opens asked for together load up to three at a time and become tabs in the order asked;
+asking again for a file that is loading waits for the same load and gets the same `id`; closing it
+in the progress card cancels it, and the call is answered with an error. A file that is open
+already, a dry run and `file.open {data}` run at once.
+
 Four parameters work in the `params` of every command and need no entry in its doc: `where` (an
 object of `node.find` filters; the layers it finds become the command's `ids`, and the result gets
 `matched` and `ids`; no match skips the command with `{"matched": 0, "ids": [], "skipped": true}`,
@@ -398,10 +406,15 @@ Returns `{"command": id}` for shortcuts.
 Type into the text being edited (start editing with a double-click, `text.edit.begin {id}`, or the
 text tool).
 
-### `ui.open {path}`
+### `ui.open {path, queued?}`
 
 Open a file the way the Open dialog does (the Home screen closes). Returns `{"opened": true}`, or
 `{"opened": false}` when the file could not be opened.
+
+With `queued: true` the call returns `{"queued": true}` at once and the file opens a few frames
+later behind the progress card, the way File > Open, Open Recent and dropped files do. Files queued
+together share one card and open in the order queued, the last one in front. Failures show as a
+message in the window, not in the reply: use plain `ui.open` when the script needs the outcome.
 
 ### `ui.focus {}`
 

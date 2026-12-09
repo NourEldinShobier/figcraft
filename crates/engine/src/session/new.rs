@@ -39,6 +39,7 @@ impl Session {
             actor: String::new(),
             rolling_back: false,
             agent_presence: None,
+            preloaded: Vec::new(),
         }
     }
 

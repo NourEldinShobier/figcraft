@@ -31,6 +31,19 @@ impl Ui {
         self.frame_output(events);
     }
 
+    /// Frames until the files opening behind the card are open (their workers read them on threads
+    /// of their own, so how many frames that takes is not fixed).
+    pub(crate) fn settle_opens(&mut self) {
+        for _ in 0..4000 {
+            if self.app.opening.is_empty() && self.app.ui.pending_opens.is_empty() {
+                return;
+            }
+            self.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the files being opened never finished");
+    }
+
     /// [`Self::frame`], returning what egui output (the AccessKit tree when it's enabled).
     pub(crate) fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.frame_with(events, Default::default())

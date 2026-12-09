@@ -10,7 +10,7 @@
 //! - `ui.pointer {kind: down|move|up|click|double|hover|drag, x, y (page) | sx, sy (screen), to?, shift?, alt?, cmd?}`
 //! - `ui.key {key, shift?, cmd?, alt?}` — a shortcut as if typed on the canvas
 //! - `ui.type {text}` — type into the text being edited
-//! - `ui.open {path}` — open a file as the Open dialog does; answers `{opened}`
+//! - `ui.open {path, queued?}` — open a file as the Open dialog does; answers `{opened}`, or `{queued}` when `queued` is true
 //! - `ui.focus {}` — bring the window to the front (restore it, ask for focus and attention); the
 //!   app uses it when a second launch with a file hands the file to the running window
 //! - `ui.invite {link}` — open the Join dialog with a `figcraft:` invite link filled in, as the
@@ -539,7 +539,7 @@ fn request_paint(app: &FigApp, ctx: &Context) {
         crate::repaint_in(ctx, (d - app.clock.now()).clamp(0.0, SHOT_TIMEOUT));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if app.async_control.has_in_flight() {
+    if app.async_control.has_in_flight() || !app.opening.is_empty() {
         crate::repaint_in(ctx, 0.05);
     }
 }
@@ -552,6 +552,8 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         crate::control_async::poll(app, ctx);
+        // An agent's `file.open` is answered while no frame draws, as a save is.
+        crate::opening::poll(app, ctx);
         let roots = app.automation_roots.clone();
         let calls = app.chat.take_bridge_calls(roots);
         app.control_queue.extend(calls);
@@ -640,7 +642,10 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
 /// against this pass's geometry, and run state-only requests for the window drawing now.
 pub fn drain(app: &mut FigApp, ctx: &Context) {
     #[cfg(not(target_arch = "wasm32"))]
-    crate::control_async::poll(app, ctx);
+    {
+        crate::control_async::poll(app, ctx);
+        crate::opening::poll(app, ctx);
+    }
     let now = app.clock.now();
     let viewport = ctx.viewport_id();
     // This pass's geometry defines the epoch: a resize, DPI change or zoom change (back or not)
@@ -867,6 +872,8 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
+    let shown = shown_state(app);
+    let back = targets_back_tab(app, &r.params);
     let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
@@ -881,7 +888,37 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     } else {
         let _ = r.reply.send(ControlReply { id: r.id, result: res });
     }
-    ctx.request_repaint();
+    // Only a change of what is in front makes the front tab repaint at once; a back tab's edit
+    // (its dirty dot) waits a moment, so an agent's burst there costs a few frames, not one each.
+    if shown_state(app) != shown || !(is_read(&r.method, &r.params) || back) {
+        ctx.request_repaint();
+    } else if !is_read(&r.method, &r.params) {
+        crate::repaint_in(ctx, BACK_TAB_REPAINT_SECS);
+    }
+}
+
+/// How soon the app paints after a command that changed only a tab that is not in front.
+const BACK_TAB_REPAINT_SECS: f64 = 0.2;
+
+/// What the window shows of the session: the tabs, the one in front, and its revision and selection.
+fn shown_state(app: &FigApp) -> (usize, usize, Option<(u64, u64)>, u64) {
+    let front = app.session.ds().ok().map(|d| (d.uid, d.revision));
+    (app.session.docs.len(), app.session.active, front, app.session.document_selection_revision())
+}
+
+/// A request that only reads: it changes nothing on screen unless the state above moves.
+fn is_read(method: &str, p: &Value) -> bool {
+    match method {
+        "document.inspect" | "node.get" | "doc.revision" | "engine.commands" => true,
+        "engine.execute" => p.get("command").and_then(Value::as_str).is_some_and(|c| figcraft_engine::cmd::READ_ONLY.contains(&c)),
+        _ => false,
+    }
+}
+
+/// Whether the request names a `document` other than the tab in front.
+fn targets_back_tab(app: &FigApp, p: &Value) -> bool {
+    let front = app.session.ds().ok().map(|d| d.uid);
+    document_of(p).and_then(|d| app.session.document_uid(d).ok()).is_some_and(|uid| Some(uid) != front)
 }
 
 /// Reserve this request's actual surface against the capture budget; `true` when it must be
@@ -1628,9 +1665,10 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
-            if FigApp::joins_auto_save(cmd) {
+            if app.joins_auto_save(cmd, &params) {
                 app.finish_auto_saves();
             }
+            let params = app.refresh_params(cmd, &params);
             let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
@@ -1703,6 +1741,12 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
         }
         "ui.open" => {
             let path = p.get("path").and_then(Value::as_str).ok_or("`path` required")?;
+            // Behind the progress card with the other files queued: a batch shows one card.
+            if p.get("queued").and_then(Value::as_bool) == Some(true) {
+                crate::pending_open::queue_open(app, "file.open", json!({"path": path}));
+                ctx.request_repaint();
+                return Ok(json!({"queued": true}));
+            }
             let opened = app.run_user("file.open", json!({"path": path})).is_some();
             if opened {
                 app.ui.home = false;
@@ -1850,3 +1894,12 @@ mod focus_tests;
 
 #[cfg(test)]
 mod budget_tests;
+
+#[cfg(test)]
+mod open_async_tests;
+
+#[cfg(test)]
+mod queued_open_tests;
+
+#[cfg(test)]
+mod repaint_tests;

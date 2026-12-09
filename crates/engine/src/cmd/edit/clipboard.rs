@@ -35,8 +35,8 @@ pub(super) fn store_clipboard(
         })
         .map(|(root, _)| *root)
         .collect();
-    s.clipboard.nodes = nodes;
-    s.clipboard.images = images;
+    s.clipboard.nodes = std::sync::Arc::new(nodes);
+    s.clipboard.images = std::sync::Arc::new(images);
     s.clipboard.bounds = bounds;
     s.clipboard.layers_generation = s.clipboard.layers_generation.wrapping_add(1);
     Ok(())
@@ -172,8 +172,8 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // No open file has id 0. So paste treats this copy as a copy from a different file.
     let layers_generation = s.clipboard.layers_generation.wrapping_add(1);
     s.clipboard = crate::Clipboard {
-        nodes,
-        images,
+        nodes: nodes.into(),
+        images: images.into(),
         props,
         props_source_doc,
         paint,
@@ -290,7 +290,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     let foreign = clip.source.as_ref().filter(|_| s.ds().is_ok_and(|d| d.uid != clip.source_doc));
     let copy_local = s.ds()?.uid == clip.source_doc;
     let doc = s.doc_mut()?;
-    for (k, v) in &clip.images {
+    for (k, v) in clip.images.iter() {
         doc.images.entry(k.clone()).or_insert_with(|| v.clone());
     }
     // Sections go on the page (or in sections), never in the frame being pasted into.
@@ -302,7 +302,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     let into_set = as_variants && copy_local && copied_variants_set(doc, &clip.nodes) == Some(parent);
     let mut out = Vec::new();
     let mut all = BTreeMap::new();
-    for (root, nodes) in &clip.nodes {
+    for (root, nodes) in clip.nodes.iter() {
         let copied_main = nodes.first().filter(|n| clip.copied_components.contains(root) && matches!(n.kind, NodeKind::Component { .. }));
         let main = match (copied_main, foreign) {
             (Some(_), _) if copy_local => {
@@ -595,7 +595,7 @@ pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
         let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
             .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
         let (nodes, images, bounds) = copied(&scratch, &[frame]);
-        let ours = std::mem::replace(&mut s.clipboard, crate::Clipboard { nodes, images, bounds, ..Default::default() });
+        let ours = std::mem::replace(&mut s.clipboard, crate::Clipboard { nodes: nodes.into(), images: images.into(), bounds, ..Default::default() });
         let mut p = p.clone();
         p.as_object_mut().map(|o| o.remove("svg"));
         let out = paste_replace(s, &p);

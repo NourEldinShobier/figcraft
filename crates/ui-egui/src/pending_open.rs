@@ -42,10 +42,26 @@ pub(crate) fn open_dropped(app: &mut FigApp, f: &egui::DroppedFileHandle) {
     app.ui.pending_opens.push(PendingOpen { label: name, params, command: "file.open", target: None, read });
 }
 
-fn run_pending(app: &mut FigApp, pending: PendingOpen) -> Option<Value> {
+/// Queues `command` (`file.open` or `file.openRecent`) with `params` naming a file by `path`, or by `name`
+/// and `data`: it opens behind the card a few frames later, and files queued together share one card.
+pub(crate) fn queue_open(app: &mut FigApp, command: &'static str, params: Value) {
+    let named = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+    let label = named("path")
+        .and_then(|path| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| named("name"))
+        .unwrap_or_default();
+    app.ui.pending_opens.push(PendingOpen { label, params, command, target: None, read: None });
+}
+
+fn run_pending(app: &mut FigApp, ctx: &egui::Context, pending: PendingOpen) -> Option<Value> {
     let target = match pending.target {
         Some(target) => target,
-        None if pending.command != "file.import" => return app.run_user(pending.command, pending.params),
+        None if pending.command != "file.import" => {
+            // Read and decoded on a worker: the tab and the report follow when it is ready.
+            #[cfg(not(target_arch = "wasm32"))]
+            let pending = crate::opening::start_user(app, ctx, pending)?;
+            return app.run_user(pending.command, pending.params);
+        }
         None => {
             cancel(app, tr("The destination document is unavailable. Nothing was imported.").to_string());
             return None;
@@ -148,8 +164,8 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 pending.params["x"] = json!(x);
             }
             let page = pending.target.as_ref().map(|t| (t.uid, t.page));
-            let result = run_pending(app, pending);
-            if result.is_some() && command == "file.open" {
+            let result = run_pending(app, ctx, pending);
+            if result.is_some() && matches!(command, "file.open" | "file.openRecent") {
                 app.ui.home = false;
             }
             if canvas {

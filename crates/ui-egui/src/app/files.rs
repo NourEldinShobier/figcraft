@@ -133,11 +133,7 @@ impl FigApp {
 
     pub fn open_dialog(&mut self) {
         // Opening needs no file in front: it goes ahead even if that file closed meanwhile.
-        self.pick_file(i18n::tr("Open"), &super::open_extensions(), false, |app, file| {
-            if app.run_user("file.open", file).is_some() {
-                app.ui.home = false;
-            }
-        });
+        self.pick_file(i18n::tr("Open"), &super::open_extensions(), false, |app, file| crate::pending_open::queue_open(app, "file.open", file));
     }
 
     pub fn import_dialog(&mut self, place: bool) {
@@ -377,9 +373,35 @@ impl FigApp {
     }
 
     /// Commands that write the file, or replace the document or the stamp recorded for its file:
-    /// an auto-save in flight is [`finish_auto_saves`](Self::finish_auto_saves)d before them.
-    pub(crate) fn joins_auto_save(id: &str) -> bool {
-        id.starts_with("file.save") || matches!(id, "file.close" | "file.revert" | "file.markSaved") || id.starts_with("file.open")
+    /// an auto-save in flight is [`finish_auto_saves`](Self::finish_auto_saves)d before them. An open
+    /// waits only for the auto-save of the file it names (a fresh read or a reload of it would take
+    /// the write in flight for an outside change); any other open leaves the window running.
+    pub(crate) fn joins_auto_save(&self, id: &str, params: &Value) -> bool {
+        if id.starts_with("file.open") {
+            let path = params.get("path").and_then(Value::as_str);
+            return match path {
+                // `file.openRecent` by index names its file only once it has run.
+                None => id == "file.openRecent" && !self.ui.auto_saving.is_empty(),
+                Some(path) => self
+                    .ui
+                    .auto_saving
+                    .iter()
+                    .filter_map(|(uid, _)| self.session.docs.iter().find(|d| d.uid == *uid)?.path.as_deref())
+                    .any(|saving| figcraft_engine::file_access::same_file(saving, path)),
+            };
+        }
+        id.starts_with("file.save") || matches!(id, "file.close" | "file.revert" | "file.markSaved")
+    }
+
+    /// `params` of `file.refresh` with the tabs being auto-saved named in `skip`: the file's stamp
+    /// moves under them before the write is recorded, which is not another app's save.
+    pub(crate) fn refresh_params<'a>(&self, id: &str, params: &'a Value) -> std::borrow::Cow<'a, Value> {
+        if id != "file.refresh" || self.ui.auto_saving.is_empty() {
+            return std::borrow::Cow::Borrowed(params);
+        }
+        let mut params = params.clone();
+        params["skip"] = self.ui.auto_saving.iter().map(|(uid, _)| *uid).collect();
+        std::borrow::Cow::Owned(params)
     }
 
     /// Wait for every auto-save in flight and record it, so a Save, Save As or close after it
