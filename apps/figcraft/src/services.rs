@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use figcraft_engine::{Prefs, Session};
-use figcraft_ui_egui::{DialogFuture, FigApp, Services};
+use figcraft_ui_egui::{DialogFuture, DialogsFuture, FigApp, Services};
 use serde_json::{Value, json};
 
 pub struct Desktop {
@@ -28,6 +28,10 @@ pub struct Desktop {
     /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
     /// (XWayland included) can.
     no_cursor_theme: bool,
+    /// This window is a fallback beside the one that owns the profile ([`crate::instance`]): it
+    /// leaves the saved session and the restoring mark to that window, until it takes the profile
+    /// over ([`crate::instance::take_over`]) and the flag goes down.
+    pub follower: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -134,6 +138,7 @@ impl Desktop {
             recovery,
             last_folder: Arc::default(),
             no_cursor_theme: false,
+            follower: Arc::default(),
         }
     }
 
@@ -528,13 +533,17 @@ const PORTABLE: &str = "figcraft-settings.ini";
 /// preferences in `dir` with the files open now, which the next start reopens, and where each was
 /// left, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
 /// and the live sessions' ends (one this app hosts tells everyone and stops; a joined one leaves).
-pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
+/// A `follower` ([`Desktop::follower`]) keeps the saved session and the restoring mark as the
+/// profile's owner left them.
+pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>, follower: bool) {
     app.session.remember_open_files();
     app.session.remember_views();
     if let Some(dir) = dir {
-        write_prefs(dir, &app.session.prefs);
-        // A normal quit: whatever was being restored, this run got through it.
-        mark_restoring(dir, false);
+        write_prefs_with(dir, &app.session.prefs, follower);
+        if !follower {
+            // A normal quit: whatever was being restored, this run got through it.
+            mark_restoring(dir, false);
+        }
     }
     // Before the sessions end: a recovered online file's copy waits for its session's outcome.
     if let Some(r) = recovery {
@@ -543,13 +552,27 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     drop(std::mem::take(&mut app.session.live));
 }
 
+/// [`write_prefs_with`] keeping nothing of what is on disk but the recent files.
+#[cfg(test)]
+pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
+    write_prefs_with(dir, prefs, false);
+}
+
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
-/// The recent files are merged with the ones on disk ([`merged_recents`]).
-pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
+/// The recent files are merged with the ones on disk ([`merged_recents`]). With `keep_session` the
+/// windows and tabs on disk stay as they are: the saved session is the profile owner's to write.
+pub(crate) fn write_prefs_with(dir: &Path, prefs: &Prefs, keep_session: bool) {
     let tmp = dir.join("state.json.tmp");
     let mut kept = json!(prefs);
-    kept["recent_files"] = json!(merged_recents(prefs, &read_state(dir)));
+    let on_disk = read_state(dir);
+    kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    if keep_session && let Some(map) = kept.as_object_mut() {
+        match on_disk.pointer("/prefs/session") {
+            Some(session) => map.insert("session".into(), session.clone()),
+            None => map.remove("session"),
+        };
+    }
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, state_file(dir)));
@@ -560,7 +583,7 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
 
 /// Write `bytes` to `path`, owner read/write only on Unix from before the first byte (a leftover
 /// file from a crash is narrowed too: the mode given at open only applies to new files).
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
@@ -702,6 +725,17 @@ impl Services for Desktop {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
     }
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> DialogsFuture {
+        let pick = self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_files();
+        let last = self.last_folder.clone();
+        Box::pin(async move {
+            let paths: Vec<PathBuf> = pick.await?.iter().map(|f| f.path().to_path_buf()).collect();
+            if let (Some(folder), Ok(mut last)) = (paths.first().and_then(|p| folder_to_remember(p, false)), last.lock()) {
+                *last = Some(folder);
+            }
+            Some(paths)
+        })
+    }
     fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> DialogFuture {
         let mut dialog = self.dialog_in_last_folder(title).set_file_name(name);
         for (label, extensions) in save_filters(exts) {
@@ -808,11 +842,11 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            write_prefs(dir, prefs);
+            write_prefs_with(dir, prefs, self.follower.load(std::sync::atomic::Ordering::SeqCst));
         }
     }
     fn restoring(&mut self, on: bool) {
-        if let Some(dir) = &self.dir {
+        if let Some(dir) = self.dir.as_ref().filter(|_| !self.follower.load(std::sync::atomic::Ordering::SeqCst)) {
             mark_restoring(dir, on);
         }
     }

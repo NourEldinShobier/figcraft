@@ -13,6 +13,13 @@ pub trait Services {
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
+    /// Pick one or several files to open, in the order the dialog lists them; the dialog's Open
+    /// takes more than one where the platform's can. Without an override, one file as
+    /// [`Services::pick_open`] picks it.
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> DialogsFuture {
+        let pick = self.pick_open(title, exts);
+        Box::pin(async move { pick.await.map(|path| vec![path]) })
+    }
     /// Pick a file and read it, where the platform hands over a file's name and contents rather
     /// than a path to it (the browser). `None`: the platform picks paths ([`Services::pick_open`]).
     fn pick_open_contents(&mut self, _title: &str, _exts: &[&str]) -> Option<ContentsFuture> {
@@ -144,6 +151,9 @@ pub enum Delivery {
 
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 
+/// The files a dialog picked ([`Services::pick_open_many`]); `None` when it was cancelled.
+pub type DialogsFuture = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
+
 /// The clipboard's text once it's read ([`Services::clipboard_read_text`]): `Ok(None)` when it
 /// holds none, `Err` when it couldn't be read (the browser was refused, the read timed out).
 pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
@@ -164,15 +174,28 @@ pub(crate) type DialogDone = Box<dyn FnOnce(&mut FigApp, Picked)>;
 /// the picked file couldn't be read.
 pub(crate) enum Picked {
     Path(PathBuf),
+    /// Several files, in the order picked.
+    Paths(Vec<PathBuf>),
     Contents(String, Vec<u8>),
     Unreadable(String),
 }
 
 impl Picked {
-    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead).
+    /// Each file as `file.open` and `file.import` take it, in the order picked (`Err`: what to tell
+    /// the user instead).
+    pub(crate) fn all_file_params(self) -> Vec<Result<Value, String>> {
+        match self {
+            Picked::Paths(paths) => paths.into_iter().map(Picked::Path).map(Picked::file_params).collect(),
+            one => vec![one.file_params()],
+        }
+    }
+
+    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead); the
+    /// first of several.
     pub(crate) fn file_params(self) -> Result<Value, String> {
         match self {
             Picked::Path(p) => Ok(json!({"path": p.to_string_lossy()})),
+            Picked::Paths(paths) => paths.into_iter().next().map_or_else(|| Err(String::new()), |p| Ok(json!({"path": p.to_string_lossy()}))),
             Picked::Contents(name, bytes) => {
                 use base64::Engine as _;
                 Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name}))

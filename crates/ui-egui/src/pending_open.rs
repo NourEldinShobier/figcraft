@@ -60,6 +60,8 @@ fn run_pending(app: &mut FigApp, ctx: &egui::Context, pending: PendingOpen) -> O
             // Read and decoded on a worker: the tab and the report follow when it is ready.
             #[cfg(not(target_arch = "wasm32"))]
             let pending = crate::opening::start_user(app, ctx, pending)?;
+            #[cfg(target_arch = "wasm32")]
+            let _ = ctx;
             return app.run_user(pending.command, pending.params);
         }
         None => {

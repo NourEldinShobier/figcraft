@@ -25,6 +25,9 @@ type Waiting = Arc<Mutex<WaitingGates>>;
 struct WaitingGates {
     closed: bool,
     gates: Vec<RequestGate>,
+    /// The only methods this listener queues (the hand-off channel, [`crate::instance`]); every other
+    /// one is refused before it reaches the UI's queue. `None`: all of them.
+    only: Option<&'static [&'static str]>,
 }
 type CtxSlot = Arc<Mutex<Option<egui::Context>>>;
 
@@ -179,12 +182,37 @@ pub fn serve_listener(
     ctx: CtxSlot,
     events: Arc<EventLog>,
 ) -> std::io::Result<Running> {
+    serve_gated(listener, token, roots, None, queue, ctx, events)
+}
+
+/// [`serve_listener`] for a channel that takes only the methods in `only`: any other (and
+/// `events.poll`) is refused with an error before anything is queued.
+pub fn serve_only(
+    listener: TcpListener,
+    token: String,
+    only: &'static [&'static str],
+    queue: Queue,
+    ctx: CtxSlot,
+    events: Arc<EventLog>,
+) -> std::io::Result<Running> {
+    serve_gated(listener, token, None, Some(only), queue, ctx, events)
+}
+
+fn serve_gated(
+    listener: TcpListener,
+    token: String,
+    roots: Option<Arc<Roots>>,
+    only: Option<&'static [&'static str]>,
+    queue: Queue,
+    ctx: CtxSlot,
+    events: Arc<EventLog>,
+) -> std::io::Result<Running> {
     let port = listener.local_addr()?.port();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let ended = Arc::new(AtomicBool::new(false));
     let done = ended.clone();
-    let waiting: Waiting = Arc::default();
+    let waiting: Waiting = Arc::new(Mutex::new(WaitingGates { only, ..WaitingGates::default() }));
     let queued = waiting.clone();
     std::thread::Builder::new().name("figcraft-control".into()).spawn(move || {
         let mut workers = Vec::new();
@@ -381,6 +409,7 @@ fn serve_with_events(
     out.set_write_timeout(Some(timeout))?;
     let mut reader = BufReader::new(out.try_clone()?);
     let set_idle = |since: Option<Instant>| *idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = since;
+    let only = waiting.and_then(|w| w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).only);
     loop {
         set_idle(Some(Instant::now()));
         // A new buffer each time: an idle connection keeps no large line's capacity.
@@ -433,6 +462,11 @@ fn serve_with_events(
                 }
                 let method = v.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                 let params = v.get("params").cloned().unwrap_or(json!({}));
+                if let Some(only) = only.filter(|only| !only.contains(&method.as_str())) {
+                    let error = format!("this channel takes only {}", only.join(", "));
+                    writeln!(out, "{}", json!({"id": id, "ok": false, "error": error}))?;
+                    continue;
+                }
                 // A poll waits on the shared log, not on a frame: it needs no UI thread and no
                 // request slot, and it works while the window is minimised.
                 if method == "events.poll" {

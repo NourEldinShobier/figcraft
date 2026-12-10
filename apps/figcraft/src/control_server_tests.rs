@@ -744,3 +744,32 @@ fn a_trickled_first_line_ends_at_the_token_wait() {
     drop(client);
     let _ = trickle.join();
 }
+
+// The hand-off channel is no control channel: with the token it still queues only the methods it
+// was given, and refuses every other before anything reaches the UI's queue.
+#[test]
+fn a_restricted_channel_refuses_other_methods_without_queueing_them() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let q = queue();
+    let running = serve_only(listener, "secret-token".into(), &["ui.focus"], q.clone(), context(), Arc::new(EventLog::default())).unwrap();
+    let client = TcpStream::connect(("127.0.0.1", running.port())).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut out = client.try_clone().unwrap();
+    let mut reader = BufReader::new(client);
+    for (id, method) in [(1, "engine.execute"), (2, "events.poll"), (3, "ui.screenshot")] {
+        writeln!(out, r#"{{"id":{id},"method":"{method}","params":{{"command":"file.new"}},"token":"secret-token"}}"#).unwrap();
+        let refused = reply(&mut reader);
+        assert_eq!((refused["id"].as_i64(), refused["ok"].clone()), (Some(id), json!(false)), "{method}: {refused}");
+        assert!(refused["error"].as_str().unwrap().contains("ui.focus"), "{refused}");
+    }
+    assert!(q.lock().unwrap().is_empty(), "nothing refused was queued");
+    // The allowed one is queued (nobody answers it here).
+    writeln!(out, r#"{{"id":4,"method":"ui.focus","params":{{}},"token":"secret-token"}}"#).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while q.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "the allowed request was never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(q.lock().unwrap()[0].method, "ui.focus");
+    running.stop();
+}

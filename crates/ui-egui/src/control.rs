@@ -11,8 +11,8 @@
 //! - `ui.key {key, shift?, cmd?, alt?}` — a shortcut as if typed on the canvas
 //! - `ui.type {text}` — type into the text being edited
 //! - `ui.open {path, queued?}` — open a file as the Open dialog does; answers `{opened}`, or `{queued}` when `queued` is true
-//! - `ui.focus {}` — bring the window to the front (restore it, ask for focus and attention); the
-//!   app uses it when a second launch with a file hands the file to the running window
+//! - `ui.focus {}` — bring the window to the front (restore it, ask for focus and attention); a
+//!   second launch uses it, after `ui.open` or `ui.invite`, on the app's hand-off channel
 //! - `ui.invite {link}` — open the Join dialog with a `figcraft:` invite link filled in, as the
 //!   app does for a link it was started with
 //! - `ui.input {events: [{move|down|up: [x, y], button?} | {key, shift?, alt?, cmd?} | {text} | {leave}

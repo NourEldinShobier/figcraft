@@ -38,6 +38,7 @@ mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
+mod instance;
 mod launch_profile;
 mod nightly_session;
 mod process_identity;
@@ -81,6 +82,15 @@ struct App {
     queue: Arc<Mutex<Vec<ControlRequest>>>,
     /// The control server `--control PORT` started, stopped when the app closes.
     control: Option<control_server::Running>,
+    /// The profile's lock and the hand-off channel, when this window owns the profile
+    /// ([`instance`]).
+    instance: Option<instance::Primary>,
+    /// A fallback window beside the profile's owner: it keeps the saved session as it is, until
+    /// the owner has ended and this window takes the profile over ([`App::promote`]). Shared with
+    /// the preferences service.
+    follower: Arc<std::sync::atomic::AtomicBool>,
+    /// When a follower looks again for a profile without an owner.
+    promote_at: std::time::Instant,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     /// The window title last sent: a viewport command asks for another frame, so it's only sent
     /// when the title changes (sending it every frame kept an idle window redrawing).
@@ -125,6 +135,38 @@ fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> Vec<[f32; 4]> {
             [points(f64::from(at.x)), points(f64::from(at.y)), points(f64::from(size.width)), points(f64::from(size.height))]
         })
         .collect()
+}
+
+/// How often a fallback window looks for a profile whose owner has ended.
+const PROMOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl App {
+    /// A fallback window ([`instance::Claim::Fallback`]) takes the profile once the owner has ended
+    /// (it was hung, or slow to quit): from then on it saves the session, and serves later launches,
+    /// as an owner does, so the profile never has two windows and the files open here are kept.
+    fn promote(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.follower.load(SeqCst) || self.instance.is_some() {
+            return;
+        }
+        if let Some(owner) = services::config_dir().and_then(|dir| instance::take_over(&dir)) {
+            self.follower.store(false, SeqCst);
+            self.instance = with_app(|fig| published(Some(owner), &self.queue, &self.ctx_slot, &fig.session)).flatten();
+        }
+    }
+
+    /// [`App::promote`] every [`PROMOTE_EVERY`] while this window follows.
+    fn promote_in_time(&mut self, ctx: &egui::Context) {
+        if !self.follower.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if self.promote_at <= std::time::Instant::now() {
+            self.promote_at = std::time::Instant::now() + PROMOTE_EVERY;
+            self.promote();
+        }
+        // An idle window draws no frames: look again.
+        ctx.request_repaint_after(PROMOTE_EVERY);
+    }
 }
 
 impl eframe::App for App {
@@ -182,6 +224,7 @@ impl eframe::App for App {
         {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
+        self.promote_in_time(ctx);
         // Last: closing the main window asks about unsaved changes (and keeps the app running
         // while other windows are open), through the runtime's close path.
         with_app(|fig| fig.close_path(ctx));
@@ -221,13 +264,19 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // Agents and scripts can't reach a closing app: its connection file goes first.
         with_app(|fig| fig.agents = None);
+        // An owner that ended since the last look leaves this window the profile to save.
+        self.promote();
         if let Some(control) = self.control.take() {
             control.stop();
+        }
+        // Launches no longer hand files to a closing window; the lock stays until it has saved.
+        if let Some(instance) = self.instance.as_mut() {
+            instance.unpublish();
         }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
         with_app(|fig| {
-            services::shutdown(fig, services::config_dir().as_deref(), copies);
+            services::shutdown(fig, services::config_dir().as_deref(), copies, self.follower.load(std::sync::atomic::Ordering::SeqCst));
             // An update that waits for the app to close installs now: the app lives in a
             // thread-local, and the process can end without dropping it.
             fig.start_pending_update();
@@ -401,7 +450,7 @@ fn main() -> eframe::Result {
         );
         return Ok(());
     }
-    let args = args::parse(&args);
+    let mut args = args::parse(&args);
     if let Some(flag) = args.unknown.first() {
         eprintln!(
             "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [--automation-allow-server URL]... [FILE | figcraft://join?...]..."
@@ -418,6 +467,19 @@ fn main() -> eframe::Result {
     // The control channel is the stable app's (agents, automation): a Nightly never opens one,
     // and never inherits the environment variable that would.
     let port = if nightly { None } else { args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())) };
+    // One window owns the profile ([`instance`]): a launch beside it hands its files over and ends
+    // here, before any session, font or window work. One that can't reach it opens its own window,
+    // fresh, so nothing is lost.
+    let (instance, follower) = match instance::enter(&args, port) {
+        instance::Claim::Primary(primary) => (Some(primary), false),
+        instance::Claim::Handed => return Ok(()),
+        instance::Claim::Fallback(rest) => {
+            // What the owner took is open there: this window starts fresh with the rest.
+            (args.files, args.join, args.fresh) = (rest.files, rest.join, true);
+            (None, true)
+        }
+        instance::Claim::Unmanaged => (None, false),
+    };
     // System fonts: index them in the background, then wake the UI (an idle window draws no frames)
     // to lay text out again with them.
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -436,6 +498,10 @@ fn main() -> eframe::Result {
         fonts_wake();
     });
     let mut session = Session::empty();
+    let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    // Published at once, so that a launch right behind this one finds the record in milliseconds; its
+    // files wait in the queue until the window drains it.
+    let instance = published(instance, &queue, &ctx_slot, &session);
     // Live sessions: the network threads wake the window when something arrives.
     session.live.install(Box::new(figcraft_collab_net::NetLink::new(Arc::new(wake(&ctx_slot)))));
     // The preferences first: a file named on the command line opens where it was left and goes to
@@ -447,6 +513,8 @@ fn main() -> eframe::Result {
     #[cfg(not(target_os = "linux"))]
     let xwayland = false;
     let svc = services::Desktop::load(recovery.clone(), xwayland);
+    svc.follower.store(follower, std::sync::atomic::Ordering::SeqCst);
+    let follower_flag = svc.follower.clone();
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
@@ -494,7 +562,9 @@ fn main() -> eframe::Result {
     let saved_main = session.prefs.session.windows.first().cloned();
     let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
     let start = if saved_main.is_some() {
-        services::start_session(services::config_dir().as_deref(), session, args.fresh)
+        // A fallback window leaves the restoring mark to the profile's owner.
+        let marks = services::config_dir().filter(|_| !follower);
+        services::start_session(marks.as_deref(), session, args.fresh)
     } else {
         if reopens_files(first_run, session.prefs.start_on_home || args.fresh) {
             for (path, e) in session.reopen_files() {
@@ -538,7 +608,6 @@ fn main() -> eframe::Result {
     if let Some(link) = &args.join {
         figcraft_ui_egui::live::open_invite(&mut fig, link);
     }
-    let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
     let mut control = None;
     if let Some(p) = port {
         let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
@@ -669,6 +738,9 @@ fn main() -> eframe::Result {
             Ok(Box::new(App {
                 queue,
                 control,
+                instance,
+                follower: follower_flag,
+                promote_at: std::time::Instant::now(),
                 ctx_slot,
                 title: String::new(),
                 files,
@@ -697,6 +769,24 @@ fn main() -> eframe::Result {
     // Start again on other graphics, or say why instead of quitting silently: release builds on
     // Windows have no console. A handoff start does not reach the window here.
     graphics.finish(result, frames, port.is_some())
+}
+
+/// The profile's owner with its hand-off channel serving into `queue`; without the channel it gives
+/// the profile up (the lock goes), so that later launches start windows of their own as before.
+fn published(
+    owner: Option<instance::Primary>,
+    queue: &Arc<Mutex<Vec<ControlRequest>>>,
+    ctx: &Arc<Mutex<Option<egui::Context>>>,
+    session: &Session,
+) -> Option<instance::Primary> {
+    let mut owner = owner?;
+    match owner.publish(queue.clone(), ctx.clone(), session.events.clone()) {
+        Ok(()) => Some(owner),
+        Err(e) => {
+            log::error!("instance hand-off channel: {e}");
+            None
+        }
+    }
 }
 
 /// Whether the files open when the app last quit open again: not on a first run (no settings kept

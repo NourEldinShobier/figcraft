@@ -2385,11 +2385,15 @@ only: a host stops hosting it, a guest leaves it.
   Preferences checkbox. Starting the app with an invite link (`figcraft "figcraft://join?…"`)
   joins that session.
 - **Opening a file while FigCraft runs.** `figcraft file.figcraft`, a double-click in the file
-  manager and a `figcraft://join` link do not start a second app while a window listens on the
-  default control port: the running window opens the file as a tab (or shows the Join dialog with
-  the link), comes to the front, and the new process exits. If the window cannot be reached or
-  refuses a file, that launch opens it in a window of its own. An agent never switches the user's
-  tab or takes the window's focus: `file.open` called by an agent (any MCP call, or
+  manager, Open with, the Launcher, the Start menu and a `figcraft://join` link do not start a
+  second window: one window owns the settings folder (`instance.lock`, with its port and token in
+  `instance.json` there; `docs/control-protocol.md`, *The hand-off channel*). A later launch hands it
+  its files in order, queued as tabs behind one progress card (or shows the Join dialog with the
+  link), brings it to the front and exits before it shows a window; a launch with no file only
+  brings it to the front. If the window cannot be reached within about 10 s, that launch opens a
+  window of its own, without restoring the last session. `--control`, `FIGCRAFT_CONTROL_PORT` and
+  the `--automation-*` flags keep a process of their own, and the hand-off does not use the
+  `--control` port. An agent never switches the user's tab or takes the window's focus: `file.open` called by an agent (any MCP call, or
   `engine.execute` with `agent`) opens the file behind the tab in front unless the call passes
   `activate: true`.
 

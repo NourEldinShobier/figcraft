@@ -112,7 +112,7 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     fig.session.live.install(Box::new(Leaves(left.clone())));
     let joined = fig.run("collab.join", json!({"link": "ws://127.0.0.1:9/?file=f1&token=EditSecretEditSecret00"})).unwrap();
     fig.session.prefs.user_name = "Ada".into();
-    crate::services::shutdown(&mut fig, Some(&dir), None);
+    crate::services::shutdown(&mut fig, Some(&dir), None, false);
     assert_eq!(*left.lock().unwrap(), [joined["session"].as_u64().unwrap()], "the session was left");
     assert!(!fig.session.live.available(), "nothing is left to send on");
     assert_eq!(start(&dir).session.prefs.user_name, "Ada", "the preferences were kept");
@@ -193,4 +193,21 @@ fn links_in_the_interface_open_in_the_browser() {
     let eframe: Vec<&str> = manifest.lines().filter(|l| l.trim_start().starts_with("eframe =")).collect();
     assert!(!eframe.is_empty(), "the app depends on eframe");
     assert!(eframe.iter().any(|l| l.contains("\"links\"")), "eframe is built with `links`: {eframe:?}");
+}
+
+/// A fallback window ([`crate::instance`]) saves its preferences but leaves the windows and tabs
+/// the profile's owner kept.
+#[test]
+fn a_follower_keeps_the_saved_session_of_the_profile_owner() {
+    use figcraft_engine::restore::SavedWindow;
+    let dir = root("follower");
+    let session = |maximized| figcraft_engine::restore::SavedSession { windows: vec![SavedWindow { maximized, ..Default::default() }] };
+    let owner = figcraft_engine::Prefs { session: session(true), ..Default::default() };
+    crate::services::write_prefs(&dir, &owner);
+    let follower = figcraft_engine::Prefs { user_name: "Ada".into(), session: session(false), ..Default::default() };
+    crate::services::write_prefs_with(&dir, &follower, true);
+    let kept = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap();
+    assert_eq!(kept.user_name, "Ada", "its own preferences are saved");
+    assert!(kept.session.windows[0].maximized, "the owner's session stays");
+    let _ = std::fs::remove_dir_all(&dir);
 }

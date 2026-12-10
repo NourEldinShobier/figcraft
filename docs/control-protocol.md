@@ -1,6 +1,6 @@
 # FigCraft control protocol
 
-Without `--control`, the window listens on port 7979 when that port is free (the first window to start gets it; a second one runs without a control channel). `--control <port>` picks the port and, as before, skips restoring the window size and the Home start screen. The desktop app can be driven by other programs (tests, scripts, `figcraft-cli mcp --attach`,
+Without `--control` (or `FIGCRAFT_CONTROL_PORT`) the window opens no control port of its own: it serves only the hand-off channel (below) and, while the Launcher's switch names FigCraft, the agents channel. `--control <port>` picks the port and, as before, skips restoring the window size and the Home start screen. The desktop app can be driven by other programs (tests, scripts, `figcraft-cli mcp --attach`,
 sibling Crafting Apps) through a loopback socket:
 
 ```bash
@@ -42,6 +42,25 @@ sends its own), or with `auth {token}`. Requests are the lines above without `"t
 1 MiB; replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file
 access*); `agent.folders {}` answers which. A window started with `--control` has no agents channel.
 `figcraft-cli mcp` is its client (`docs/mcp.md`).
+
+**The hand-off channel.** One window owns each profile (the settings folder; a Nightly has its own).
+It holds the OS lock `<settings folder>/instance.lock` and serves a third loopback channel, on a free
+port with a token of its own, whose only job is to let later launches give it their files. The port,
+the token and the process id are in `<settings folder>/instance.json`, readable only by the user and
+removed when the window closes. The channel speaks the protocol above but queues only `ui.open`,
+`ui.invite` and `ui.focus`; any other method, `engine.execute` and `events.poll` included, is refused
+with an error before anything is queued. A launch that finds the lock taken (the system starts one
+process per file selected in Explorer, a double-click, Open with, the Launcher, the Start menu)
+sends `ui.open {path, queued: true}` for each file in order, `ui.invite {link}` for an invite link,
+then `ui.focus`, and exits without showing a window; a launch with no file sends only `ui.focus`.
+The files become tabs of the window that was last in front. A launch that cannot reach the owner
+within about 10 s (it is stuck, or the record is missing) opens a window of its own that starts
+without restoring the last session and leaves the saved session to the owner, so nothing is lost.
+A start again after a graphics failure waits up to 5 s for the lock instead. Launches with
+`--control`, `FIGCRAFT_CONTROL_PORT`, `--automation-read-root`, `--automation-write-root` or
+`--automation-allow-server`, and runs with no settings folder, keep a process of their own and take
+no part in this. Scripts and agents have no use for this channel: `--control` and the agents channel
+are theirs.
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
 real UI state. A request that the UI doesn't answer within 60 s gets a timeout error that says what

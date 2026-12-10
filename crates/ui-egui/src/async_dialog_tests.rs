@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use figcraft_engine::Session;
 
-use crate::{ContentsFuture, DialogFuture, FigApp, Services};
+use crate::{ContentsFuture, DialogFuture, DialogsFuture, FigApp, Services};
 
 /// The frames the card is on screen before the queued files open, and the reading on workers.
 fn open_pending(app: &mut FigApp) {
@@ -49,6 +49,36 @@ fn open_dialog_finishes_after_the_async_picker_returns() {
     assert_eq!(app.session.docs[0].path.as_deref(), Some(path.to_string_lossy().as_ref()));
     assert!(!app.ui.home);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A picker that returns several files at once.
+struct OpenMany(Vec<PathBuf>);
+
+impl Services for OpenMany {
+    fn pick_open_many(&mut self, _title: &str, _exts: &[&str]) -> DialogsFuture {
+        Box::pin(std::future::ready(Some(self.0.clone())))
+    }
+}
+
+#[test]
+fn open_dialog_queues_every_picked_file_in_order() {
+    let paths: Vec<PathBuf> = ["c.figcraft", "a.figcraft", "b.figcraft"].iter().map(|n| std::env::temp_dir().join(n)).collect();
+    let mut app = FigApp::new(Session::empty(), Box::new(OpenMany(paths.clone())));
+    app.open_dialog();
+    app.poll_dialog(&egui::Context::default());
+    let queued: Vec<&str> = app.ui.pending_opens.iter().map(|p| p.params["path"].as_str().unwrap()).collect();
+    assert_eq!(queued, paths.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>(), "one pending open per file, in the order picked");
+}
+
+/// A platform that picks one file keeps working: the default picks it through `pick_open`.
+#[test]
+fn open_dialog_with_a_single_file_picker_queues_one_file() {
+    let path = std::env::temp_dir().join("single.figcraft");
+    let mut app = FigApp::new(Session::empty(), Box::new(OpenFile(path.clone())));
+    app.open_dialog();
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(app.ui.pending_opens.len(), 1);
+    assert_eq!(app.ui.pending_opens[0].params["path"].as_str(), path.to_str());
 }
 
 /// Every picker answers `self.0`.

@@ -132,8 +132,31 @@ impl FigApp {
     }
 
     pub fn open_dialog(&mut self) {
-        // Opening needs no file in front: it goes ahead even if that file closed meanwhile.
-        self.pick_file(i18n::tr("Open"), &super::open_extensions(), false, |app, file| crate::pending_open::queue_open(app, "file.open", file));
+        // Opening needs no file in front: it goes ahead even if that file closed meanwhile. Files
+        // picked together queue in the order picked and share one progress card.
+        let (title, exts) = (i18n::tr("Open"), super::open_extensions());
+        self.start_pick(
+            |services| -> PickFuture {
+                match services.pick_open_contents(title, &exts) {
+                    Some(read) => {
+                        Box::pin(async move { read.await.map(|r| r.map_or_else(Picked::Unreadable, |(name, bytes)| Picked::Contents(name, bytes))) })
+                    }
+                    None => {
+                        let pick = services.pick_open_many(title, &exts);
+                        Box::pin(async move { pick.await.map(Picked::Paths) })
+                    }
+                }
+            },
+            false,
+            |app, picked| {
+                for file in picked.all_file_params() {
+                    match file {
+                        Ok(file) => crate::pending_open::queue_open(app, "file.open", file),
+                        Err(why) => app.show_error(why),
+                    }
+                }
+            },
+        );
     }
 
     pub fn import_dialog(&mut self, place: bool) {

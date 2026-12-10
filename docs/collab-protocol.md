@@ -971,7 +971,7 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
   opens without joining (paste the link) until it does.
 - **Linux and FreeBSD**: the desktop entry declares `x-scheme-handler/figcraft` and passes URLs
   (`%U`); the app joins from its command line.
-- An app that is already running doesn't receive the link: a second window starts and joins.
+- An app that is already running receives the link: the launch hands it over (`ui.invite`) and ends, and the running window shows the Join dialog with the link filled in. Only a launch that cannot reach the running window in about 10 s starts a window of its own and joins there.
 
 ## Offline and reconnect
 
