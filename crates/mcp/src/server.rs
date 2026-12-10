@@ -82,6 +82,11 @@ pub struct Server {
     /// The client's name from `initialize` (`clientInfo.title`, else `.name`; empty until then):
     /// every command runs as this AI agent, so its comments are signed with it, not the user's name.
     agent: String,
+    /// This connection's label for the engine: the client's name and a short suffix of its own, so
+    /// two agents of one client are two callers (undo, who owns an open file).
+    session: String,
+    /// The suffix of [`Server::session`].
+    suffix: String,
     /// Ids (as JSON text) of requests the client cancelled before they started.
     cancelled: HashSet<String>,
     /// Requests read but not started (only the concurrent loop sees any).
@@ -117,14 +122,17 @@ fn read_frame(input: &mut impl BufRead) -> std::io::Result<Option<Frame>> {
 struct AsAgent<'a> {
     inner: &'a mut dyn Backend,
     agent: &'a str,
+    session: &'a str,
 }
 
 impl Backend for AsAgent<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
-        if method == "engine.execute"
+        // A call that names a `document` says who asks, so a closed one says who closed it.
+        if (method == "engine.execute" || params.get("document").is_some())
             && let Some(p) = params.as_object_mut()
         {
             p.insert("agent".into(), json!(self.agent));
+            p.insert("session".into(), json!(self.session));
         }
         self.inner.call(method, params)
     }
@@ -185,18 +193,38 @@ fn client_name(params: &Value) -> String {
     name("title").or_else(|| name("name")).unwrap_or_default().chars().take(256).collect()
 }
 
+/// A short suffix that differs from connection to connection (several agents of one client are
+/// told apart by it): a counter digit, so connections of one process never share it, and three
+/// random digits, so connections of different processes rarely do.
+fn session_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    format!("#{:x}{:03x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16, h.finish() & 0xfff)
+}
+
+/// The label one connection of client `name` goes by.
+fn session_label(name: &str, suffix: &str) -> String {
+    let name: String = name.chars().take(40).collect();
+    format!("{} {suffix}", if name.is_empty() { "AI agent" } else { &name })
+}
+
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload.downcast_ref::<&str>().map(ToString::to_string).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
 }
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
+        let suffix = session_suffix();
         Self {
             backend,
             initialized: false,
             profile: Profile::Full,
             roots: None,
             agent: String::new(),
+            session: session_label("", &suffix),
+            suffix,
             cancelled: HashSet::new(),
             queued: 0,
             dropped: 0,
@@ -236,12 +264,35 @@ impl Server {
     /// Requests run in the order they arrive; a `notifications/cancelled` is seen only after the
     /// request it names (use [`Server::serve_concurrent`] to cancel queued requests).
     pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
-        while let Some(frame) = read_frame(&mut input)? {
-            if !self.process(frame, &mut output)? {
+        let result = self.serve_lines(&mut input, &mut output);
+        self.release_documents();
+        result
+    }
+
+    fn serve_lines(&mut self, input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
+        while let Some(frame) = read_frame(input)? {
+            if !self.process(frame, output)? {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// The stream ended: close the files this connection opened that nothing keeps (no unsaved
+    /// changes, untouched by the person), so a finished agent leaves no tabs behind. The rest stay,
+    /// owned by nobody.
+    fn release_documents(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        let mut agent = self.as_agent();
+        let Ok(rows) = agent.call("engine.execute", json!({"command": "doc.status", "params": {}})) else { return };
+        let mine = rows.as_array().into_iter().flatten().filter(|r| r.get("mine") == Some(&Value::Bool(true)));
+        for id in mine.filter_map(|r| r.get("id").cloned()).collect::<Vec<_>>() {
+            if let Err(e) = agent.call("engine.execute", json!({"command": "file.close", "params": {"ifIdle": true}, "document": id})) {
+                log::debug!("not closing document {id} on the way out: {e}");
+            }
+        }
     }
 
     /// Like [`Server::serve`], but a thread reads `input` while a request runs: a
@@ -249,6 +300,12 @@ impl Server {
     /// started yet (a request already running cannot be interrupted: the backend call blocks), and
     /// `diagnostics` shows how many requests wait.
     pub fn serve_concurrent(&mut self, input: impl Read + Send + 'static, mut output: impl Write) -> std::io::Result<()> {
+        let result = self.serve_queued(input, &mut output);
+        self.release_documents();
+        result
+    }
+
+    fn serve_queued(&mut self, input: impl Read + Send + 'static, output: &mut impl Write) -> std::io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Frame>>(256);
         std::thread::spawn(move || {
             let mut input = std::io::BufReader::new(input);
@@ -282,7 +339,7 @@ impl Server {
             }
             let Some(frame) = backlog.pop_front() else { continue };
             self.queued = backlog.len();
-            if !self.process(frame, &mut output)? {
+            if !self.process(frame, output)? {
                 break;
             }
         }
@@ -444,13 +501,14 @@ impl Server {
 
     /// The backend, acting as the client's agent.
     fn as_agent(&mut self) -> AsAgent<'_> {
-        AsAgent { inner: self.backend.as_mut(), agent: &self.agent }
+        AsAgent { inner: self.backend.as_mut(), agent: &self.agent, session: &self.session }
     }
 
     fn request(&mut self, method: &str, params: &Value, id: &Value, emit: &mut dyn FnMut(Value)) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => {
                 self.agent = client_name(params);
+                self.session = session_label(&self.agent, &self.suffix);
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
                 Ok(json!({

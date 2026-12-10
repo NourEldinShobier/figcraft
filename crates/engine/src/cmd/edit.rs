@@ -211,8 +211,10 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_u64().filter(|n| *n <= 10000).ok_or_else(|| bad(cmd, "`limit` must be an integer from 0 to 10000"))? as usize,
     };
     let details = structure_find::flag(cmd, p, "details")?.unwrap_or(false);
-    // `root` wins over `page`; either way the open page and the selection stay as they are.
-    let roots = match opt_id(cmd, p, "root")? {
+    // `root` wins over `page`; either way the open page and the selection stay as they are. A
+    // `parent` alone starts the search there, whichever page it is on.
+    let parent_root = extra.parent.filter(|i| get(p, "page").is_none() && s.doc().is_ok_and(|d| d.contains(*i)));
+    let roots = match opt_id(cmd, p, "root")?.or(parent_root) {
         Some(root) => vec![root],
         None => structure_find::pages(s, cmd, p)?,
     };
@@ -511,11 +513,21 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         spec!("node.set", "Set properties", super::props::KEYS, true, set),
-        spec!("node.get", "Get layer", "{id, fields?: [node keys], outline?: bool (not with fields)}", false, |s, p| {
-            let i = req_id("node.get", p, "id")?;
-            let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
-            Ok(crate::inspect::node_json_with_options(s.doc()?, i, 1, &options))
-        }),
+        spec!(
+            "node.get",
+            "Get layer",
+            "{id, depth? (levels of children listed, default 1; 0 gives only childCount), fields?: [node keys], outline?: bool (not with fields)}",
+            false,
+            |s, p| {
+                let i = req_id("node.get", p, "id")?;
+                let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
+                let depth = match get(p, "depth") {
+                    None => 1,
+                    Some(v) => v.as_u64().ok_or_else(|| bad("node.get", "`depth` must be an integer, 0 or more"))?.min(64) as usize,
+                };
+                Ok(crate::inspect::node_json_with_options(s.doc()?, i, depth, &options))
+            }
+        ),
         spec!(
             "node.find",
             "Find layers",
@@ -533,7 +545,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.reparent",
             "Move layer into",
-            "{ids?, parent, index? (final position among parent's children, bottom first; default top), keepRelative? (true: keep x/y/rotation relative to the new parent instead of the layer's place on the page)}",
+            "{ids?, parent, index? (final position among parent's children, bottom first; default top), keepRelative? (true: keep x/y/rotation relative to the new parent instead of the layer's place on the page), keepAbsolute? (default true: a layer that is absolute stays absolute; false: it joins the new parent's auto layout)}",
             true,
             |s, p| reparent(s, p, "node.reparent", false)
         ),

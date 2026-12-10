@@ -428,6 +428,17 @@ fn set_paints(n: &mut Node, fills: bool, paints: Vec<Paint>) {
     }
 }
 
+/// The refusal of a `fills`/`strokes` list; one holding `$var` is told the form that takes it.
+fn bad_paints(cmd: &str, one: &str, v: &Value) -> crate::EngineError {
+    let var = |p: &Value| p.get("$var").is_some() || p.get("color").is_some_and(|c| c.get("$var").is_some());
+    let hint = if v.as_array().is_some_and(|a| a.iter().any(var)) {
+        format!("; bind a variable with `{one}: {{\"$var\": name}}` (one paint) or `variable.bind`")
+    } else {
+        String::new()
+    };
+    bad(cmd, format!("`{one}s` must be paints or colours{hint}"))
+}
+
 /// `"none"` (either case) and null ask for no paint, as an empty `fills`/`strokes` list does.
 fn paint_none(v: &Value) -> bool {
     v.is_null() || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("none"))
@@ -438,7 +449,12 @@ fn paint_none(v: &Value) -> bool {
 pub(crate) fn variable_prop<'a>(cmd: &str, key: &str, value: &'a Value) -> Result<Option<&'a str>> {
     let Some(o) = value.as_object().filter(|o| o.contains_key("$var")) else { return Ok(None) };
     if !matches!(key, "fill" | "stroke") {
-        return Err(bad(cmd, format!("`{key}`: only `fill` and `stroke` take variables in props; use `variable.bind` for other fields")));
+        let form = match key {
+            "fills" => " (write `fill: {\"$var\": name}`)",
+            "strokes" => " (write `stroke: {\"$var\": name}`)",
+            _ => "",
+        };
+        return Err(bad(cmd, format!("`{key}`: only `fill` and `stroke` take variables in props; use `variable.bind` for other fields{form}")));
     }
     if o.len() != 1 {
         return Err(bad(cmd, format!("`{key}`: a `$var` wrapper takes only `$var`, with no extra keys")));
@@ -656,7 +672,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
             let b = v.as_str().and_then(figcraft_color::BlendMode::from_name).ok_or_else(|| bad(cmd, "unknown blend mode"))?;
             doc.get_mut(id)?.blend = b;
         }
-        "fills" => set_paints(doc.get_mut(id)?, true, paints_of(v).ok_or_else(|| bad(cmd, "`fills` must be paints or colours"))?),
+        "fills" => set_paints(doc.get_mut(id)?, true, paints_of(v).ok_or_else(|| bad_paints(cmd, "fill", v))?),
         "fill" => {
             if paint_none(v) {
                 set_paints(doc.get_mut(id)?, true, vec![]);
@@ -665,7 +681,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
                 set_paints(doc.get_mut(id)?, true, vec![Paint::solid(c)]);
             }
         }
-        "strokes" => set_paints(doc.get_mut(id)?, false, paints_of(v).ok_or_else(|| bad(cmd, "`strokes` must be paints or colours"))?),
+        "strokes" => set_paints(doc.get_mut(id)?, false, paints_of(v).ok_or_else(|| bad_paints(cmd, "stroke", v))?),
         "stroke" => {
             if paint_none(v) {
                 set_paints(doc.get_mut(id)?, false, vec![]);
@@ -1601,10 +1617,44 @@ pub fn weight_name(w: u16) -> &'static str {
     }
 }
 
+/// `fill` with no auto layout to fill: the layer takes its parent's width or height once and stays
+/// Fixed. The page has no size, so there it is still refused.
+fn fill_parent_size(cmd: &str, doc: &mut Document, id: NodeId, horizontal: bool) -> Result<()> {
+    let parent = doc.get(id)?.parent.and_then(|p| doc.node(p)).filter(|p| !p.is_page());
+    let (pw, ph) = parent.map(|p| (p.width, p.height)).ok_or_else(|| bad(cmd, "Fill needs an auto layout parent"))?;
+    let n = doc.get(id)?;
+    let (w, h) = if horizontal { (pw, n.height) } else { (n.width, ph) };
+    resize_node(doc, id, w, h)?;
+    if let Some(t) = doc.get_mut(id)?.kind.text_mut() {
+        t.fix_size(horizontal, !horizontal);
+    }
+    fix_axis(doc, id, horizontal)?;
+    Ok(())
+}
+
+/// What `node.set` and `node.create` say about a `fill` that [`fill_parent_size`] answered.
+pub(crate) fn fill_fallback_warnings(doc: &Document, ids: &[NodeId], props: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, long, side) in [("sizingH", "layoutSizingHorizontal", "width"), ("sizingV", "layoutSizingVertical", "height")] {
+        if props.get(key).or_else(|| props.get(long)).and_then(sizing) != Some(Sizing::Fill) {
+            continue;
+        }
+        for n in ids.iter().filter_map(|i| doc.node(*i)) {
+            if n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_none()) {
+                out.push(format!(
+                    "{} “{}”: `{key}: fill` needs an auto layout parent, so it took the parent's {side} once and stays Fixed",
+                    n.id, n.name
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn set_sizing(cmd: &str, doc: &mut Document, id: NodeId, s: Sizing, horizontal: bool) -> Result<()> {
     let parent = doc.get(id)?.parent.filter(|p| doc.node(*p).is_some_and(|p| p.layout.is_some()));
     match s {
-        Sizing::Fill if parent.is_none() => return Err(bad(cmd, "Fill needs an auto layout parent")),
+        Sizing::Fill if parent.is_none() => return fill_parent_size(cmd, doc, id, horizontal),
         Sizing::Hug if doc.get(id)?.layout.is_none() && !matches!(doc.get(id)?.kind, NodeKind::Text(_)) => {
             return Err(bad(cmd, "Hug needs auto layout or text"));
         }
@@ -1785,6 +1835,33 @@ pub fn describe(doc: &Document, id: NodeId) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_without_auto_layout_takes_the_parent_size() {
+        let mut s = crate::Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"].clone();
+        let r = s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let out = s.execute("node.set", &json!({"id": r, "props": {"sizingH": "fill"}})).unwrap();
+        assert!(out["warnings"][0].as_str().unwrap().contains("auto layout"), "{out}");
+        let n = s.execute("node.get", &json!({"id": r})).unwrap();
+        assert_eq!((n["width"].as_f64(), n["height"].as_f64()), (Some(200.0), Some(10.0)), "{n}");
+        let e = s.execute("node.set", &json!({"id": r, "props": {"fills": [{"$var": "a"}]}})).unwrap_err().to_string();
+        assert!(e.contains("`fill: {\"$var\": name}`"), "{e}");
+    }
+
+    #[test]
+    fn reparent_keeps_absolute_unless_told_otherwise() {
+        let mut s = crate::Session::new();
+        let wrap = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"].clone();
+        s.execute("node.set", &json!({"id": wrap, "props": {"layout": "horizontal"}})).unwrap();
+        let r = s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("node.set", &json!({"id": r, "props": {"absolute": true}})).unwrap();
+        let absolute = |s: &crate::Session| s.doc().unwrap().get(NodeId(r.as_u64().unwrap())).unwrap().child_layout.absolute;
+        s.execute("node.reparent", &json!({"ids": [r], "parent": wrap})).unwrap();
+        assert!(absolute(&s));
+        s.execute("node.reparent", &json!({"ids": [r], "parent": wrap, "keepAbsolute": false})).unwrap();
+        assert!(!absolute(&s));
+    }
 
     #[test]
     fn non_finite_percent_strings_are_rejected() {

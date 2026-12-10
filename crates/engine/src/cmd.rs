@@ -245,6 +245,46 @@ pub fn all_commands() -> &'static [CommandSpec] {
     &registry().list
 }
 
+/// The id a command runs as: other names callers reach for map to the real one. Applied before
+/// anything that goes by id, so an alias skips no check.
+pub fn canonical_id(id: &str) -> &str {
+    match id {
+        "node.delete" => "edit.delete",
+        _ => id,
+    }
+}
+
+/// `; did you mean ...?` for an id no command has: ids a typo away, or with the same last word.
+pub(crate) fn command_hint(id: &str) -> String {
+    // No real id is this long, and comparing junk costs its length times every command.
+    if id.len() > 64 {
+        return String::new();
+    }
+    let last = |s: &str| s.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let mut near: Vec<(usize, &str)> =
+        all_commands().iter().map(|c| (edit_distance(id, c.id), c.id)).filter(|(d, c)| *d <= 2 || last(c) == last(id)).collect();
+    near.sort_unstable();
+    let names: Vec<&str> = near.iter().take(3).map(|(_, c)| *c).collect();
+    if names.is_empty() { String::new() } else { format!("; did you mean {}?", names.join(", ")) }
+}
+
+/// Insertions, deletions and substitutions between `a` and `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let (mut diagonal, mut left) = (i, i + 1);
+        for (cell, cb) in row.iter_mut().skip(1).zip(&b) {
+            left = (diagonal + usize::from(ca != *cb)).min(left + 1).min(*cell + 1);
+            diagonal = std::mem::replace(cell, left);
+        }
+        if let Some(first) = row.first_mut() {
+            *first = i + 1;
+        }
+    }
+    row.last().copied().unwrap_or_default()
+}
+
 pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     let r = registry();
     r.index.get(id).and_then(|i| r.list.get(*i))
@@ -379,4 +419,19 @@ fn doc_param_names(doc: &'static str) -> Option<Vec<&'static str>> {
 /// `{"ok": true}` shorthand.
 pub fn ok() -> Result<Value> {
     Ok(serde_json::json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use serde_json::json;
+
+    #[test]
+    fn an_alias_runs_and_a_typo_is_told_the_real_id() {
+        let mut s = crate::Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap()["id"].clone();
+        s.execute("node.delete", &json!({"ids": [r]})).unwrap();
+        assert!(!s.doc().unwrap().contains(figcraft_doc::NodeId(r.as_u64().unwrap())));
+        let e = s.execute("shape.rectangel", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("did you mean shape.rectangle"), "{e}");
+    }
 }

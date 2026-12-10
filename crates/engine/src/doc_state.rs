@@ -20,6 +20,9 @@ pub struct HistoryEntry {
     pub time: u64,
     /// `edit` (one command or gesture) or `batch` (a group of commands).
     pub kind: &'static str,
+    /// Who made the step: the label of the AI agent connection ([`Session::caller_label`]); empty
+    /// for the user. An agent's undo refuses a step another agent made.
+    pub by: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -153,6 +156,12 @@ pub struct DocState {
     /// The canvas fits the page's content when it first gets its size. Off when the view was
     /// restored from where the file was left ([`Session::restore_view`]).
     pub fit_when_sized: bool,
+    /// The label of the AI agent connection that opened this file ([`Session::caller_label`]);
+    /// `None` for a file the user opened or took over. Only its owner closes it for an agent.
+    pub owner: Option<String>,
+    /// The user edited this file or opened it again themselves: it is not closed with the
+    /// agent session that opened it.
+    pub user_touched: bool,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -228,6 +237,8 @@ impl DocState {
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
             fit_when_sized: true,
+            owner: None,
+            user_touched: false,
         };
         st.zoom_to_fit();
         st
@@ -376,8 +387,16 @@ impl DocState {
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
-    pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, time: cmd::comment::now_secs(), kind: "edit" });
+    pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId, by: &str) {
+        self.history.undo.push(HistoryEntry {
+            label: label.to_string(),
+            doc: before,
+            selection,
+            page,
+            time: cmd::comment::now_secs(),
+            kind: "edit",
+            by: by.to_string(),
+        });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
         }

@@ -49,6 +49,7 @@ fn in_place_save_pins_undo_only_lazy_images_before_replacing_backing_file() {
         page,
         time: 0,
         kind: "edit",
+        by: String::new(),
     });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.remove(&hash_b);
 
@@ -134,6 +135,7 @@ fn in_place_save_aborts_if_undo_only_lazy_image_cannot_be_pinned() {
         page,
         time: 0,
         kind: "edit",
+        by: String::new(),
     });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.remove(&hash_b);
 
@@ -180,6 +182,7 @@ fn in_place_save_pins_an_undo_image_whose_key_now_holds_other_bytes() {
         page,
         time: 0,
         kind: "edit",
+        by: String::new(),
     });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.insert("logo".into(), figcraft_doc::ImageData::new(Arc::new(new.clone()), 4, 3));
     s.execute("file.save", &json!({})).unwrap();

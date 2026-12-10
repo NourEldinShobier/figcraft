@@ -220,6 +220,12 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         let previous = s.ds().ok().map(|d| d.uid);
         // The checks and `revert` work on the active tab: it is this one while they run.
         s.active = i;
+        // The person opening a file an agent has open takes it over: it stays when the agent leaves.
+        if !s.is_agent_call()
+            && let Some(ds) = s.docs.get_mut(i)
+        {
+            (ds.owner, ds.user_touched) = (None, true);
+        }
         remember(s, &path);
         let id = s.ds()?.uid;
         let back = |s: &mut Session| {

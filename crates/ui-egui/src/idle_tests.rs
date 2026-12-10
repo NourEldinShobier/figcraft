@@ -547,6 +547,36 @@ fn auto_save_writes_a_changed_file_then_rests() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn auto_save_is_not_postponed_for_ever_by_edits_that_never_pause() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("busy.figcraft").to_string_lossy().to_string();
+    let (mut h, _) = document();
+    h.run("file.save", json!({"path": path}));
+    h.run("pref.autoSave", json!({"on": true}));
+    h.assert_idle("a saved file");
+    // One edit a second, always closer together than the pause auto-save waits for.
+    let mut started = false;
+    for i in 0..120 {
+        h.time += 1.0;
+        h.run("shape.rectangle", json!({"x": 10 * i, "y": 300, "width": 40, "height": 40}));
+        h.frame(vec![]);
+        if !h.app.ui.auto_saving.is_empty() || !h.app.session.ds().unwrap().is_dirty() {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "the file is written although the edits never paused");
+    let start = Instant::now();
+    while !h.app.ui.auto_saving.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "saved");
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A saved file with auto-save on and one rectangle added after, so the next auto-save is due once
 /// time passes; `held` keeps its worker from encoding and writing until dropped.
 fn auto_save_due(name: &str) -> (Harness, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>) {

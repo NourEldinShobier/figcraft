@@ -135,3 +135,17 @@ fn agent_folders_names_the_roots() {
     assert_eq!(answer["confined"], true, "{answer}");
     assert!(answer["write_folder"].as_str().is_some_and(|w| w.ends_with("out")), "{answer}");
 }
+
+/// The window's auto-save is not confined to the agent's folders, so the note must not say it is.
+#[test]
+fn diagnostics_does_not_promise_that_auto_save_leaves_an_outside_file_alone() {
+    let dirs = Dirs::new("diagnostics-outside");
+    let path = dirs.p("in/seen.figcraft");
+    figcraft_engine::Session::new().execute("file.save", &json!({"path": path})).unwrap();
+    let mut s = dirs.server();
+    let r = call(&mut s, "open_file", json!({"path": path}));
+    assert!(r["isError"] != true, "{r}");
+    let d: Value = serde_json::from_str(&text(&call(&mut s, "diagnostics", json!({})))).unwrap();
+    let note = d["documents"].as_array().unwrap().iter().find_map(|d| d["autoSaveNote"].as_str().filter(|n| n.contains("outside"))).unwrap();
+    assert!(note.contains("save_file") && note.contains("may still write"), "{d}");
+}

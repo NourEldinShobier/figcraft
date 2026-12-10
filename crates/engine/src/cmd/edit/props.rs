@@ -426,6 +426,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     for i in ids.iter().copied() {
         crate::cmd::props::apply("node.set", doc, i, skipped.get(&i).unwrap_or(&props))?;
     }
+    warnings.extend(crate::cmd::props::fill_fallback_warnings(doc, &ids, &props));
     // A size that a min/max limit held back says so.
     for i in &ids {
         if let Some(n) = doc.node(*i) {
@@ -577,6 +578,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
     // their order, under the sibling that stays put and ends up just after them (none: on top).
     let above = index.and_then(|at| doc.get(parent).ok()?.children.iter().filter(|c| !ids.contains(c)).nth(at).copied());
     let keep_relative = boolean(p, "keepRelative") == Some(true);
+    let keep_absolute = boolean(p, "keepAbsolute") != Some(false);
     for i in &ids {
         let local = doc.get(*i)?.transform;
         // Counted with the layer still in place, as `reparent` expects.
@@ -584,6 +586,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
         doc.reparent(*i, parent, at)?;
         if keep_relative {
             doc.get_mut(*i)?.transform = local;
+        }
+        if !keep_absolute {
+            doc.get_mut(*i)?.child_layout.absolute = false;
         }
     }
     ok()

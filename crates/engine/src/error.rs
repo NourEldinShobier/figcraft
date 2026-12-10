@@ -2,7 +2,7 @@ use super::NodeId;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
-    #[error("unknown command `{0}` (list_commands with a filter finds ids; they look like shape.rectangle)")]
+    #[error("unknown command `{0}`{hint} (list_commands with a filter finds ids; they look like shape.rectangle)", hint = crate::cmd::command_hint(.0))]
     UnknownCommand(String),
     #[error("command `{0}` is not available right now: {1}")]
     Disabled(String, String),

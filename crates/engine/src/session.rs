@@ -7,6 +7,9 @@ use super::{
     figcraft_collab, find_command, guard, json, library, live, params, plugins, textpreview, tools,
 };
 
+/// Who the closing of a file is recorded for when the user closed it.
+pub(crate) const USER: &str = "the user";
+
 mod access;
 pub use access::Forward;
 mod exec;

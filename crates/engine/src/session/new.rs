@@ -36,6 +36,8 @@ impl Session {
             pending_events: Vec::new(),
             save_gates: Vec::new(),
             agent: None,
+            agent_session: None,
+            closed_docs: Default::default(),
             actor: String::new(),
             rolling_back: false,
             agent_presence: None,

@@ -191,6 +191,15 @@ as the user (the name from Preferences). An agent's `file.open` without `activat
 behind the tab in front (`activate: false`); the user's `file.open` switches to it. `activate`,
 when given, wins.
 
+`session` (a string, next to `agent`) labels one connection of that agent: the MCP server sends its
+client's name and a per-connection suffix (`Claude #3a1f`), so two agents of one client are
+different callers. An agent's `edit.undo` / `edit.redo` is refused when the newest step was made by
+another label, and `file.close` refuses a file another label opened (the error names it); both
+work for the user (no `agent`) and for an agent without `session` (the label is then its name).
+`doc.status` rows show `owner`, `hasFile`, `saved` and `autoSave` (`ok`, `untitled` or `outside`),
+and `file.close {ifIdle: true}` closes a file only when nothing needs it (no unsaved changes, not
+worked on by the user), answering `{closed, reason?}`; a file it keeps loses the caller's ownership.
+
 A `file.open` of a file that is not open yet reads and decodes it on a worker thread, so the window
 keeps drawing, and is answered once the file is open (the same reply as ever); a call that waits
 past the transport's timeout means the file is still opening, and `ui.inspect` lists it under

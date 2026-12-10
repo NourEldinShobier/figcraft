@@ -403,7 +403,7 @@ fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
         (path, _) => path,
     };
     let (document, presentation) = app.windows.presentation(&app.session, window);
-    if let Err(e) = front_only(&app.session, Some(document), "ui.screenshot", &params) {
+    if let Err(e) = front_only(&mut app.session, Some(document), "ui.screenshot", &params) {
         if !canceled {
             let _ = tx.send(ControlReply { id, result: Err(e) });
         }
@@ -1620,7 +1620,8 @@ fn document_of(p: &Value) -> Option<&Value> {
 /// tab in front (the same swap a command run in the background makes).
 pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
-    let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
+    let who = |k: &str| p.get(k).and_then(Value::as_str);
+    let forward = app.session.as_caller(who("agent"), who("session"), |s| s.bring_forward(target)).map_err(|e| e.to_string())?;
     let r = f(&mut app.session);
     app.session.put_back(forward);
     r
@@ -1628,9 +1629,10 @@ pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Se
 
 /// A method that acts on the tab in front (`front`, a document uid) refuses a `document` naming
 /// another file instead of quietly acting on the wrong one.
-fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) -> Result<(), String> {
+fn front_only(session: &mut Session, front: Option<u64>, method: &str, p: &Value) -> Result<(), String> {
     let Some(target) = document_of(p) else { return Ok(()) };
-    if Some(session.document_uid(target).map_err(|e| e.to_string())?) == front {
+    let who = |k: &str| p.get(k).and_then(Value::as_str);
+    if Some(session.as_caller(who("agent"), who("session"), |s| s.document_uid(target)).map_err(|e| e.to_string())?) == front {
         return Ok(());
     }
     Err(format!("`{method}` acts on the tab in front: `document` can name another open file only for {}", DOCUMENT_METHODS.join(", ")))
@@ -1656,7 +1658,8 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
 
 fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     if !DOCUMENT_METHODS.contains(&method) {
-        front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
+        let front = app.session.ds().ok().map(|d| d.uid);
+        front_only(&mut app.session, front, method, p)?;
     }
     match method {
         "engine.execute" => {
@@ -1664,12 +1667,13 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
+            let session = p.get("session").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
             if app.joins_auto_save(cmd, &params) {
                 app.finish_auto_saves();
             }
             let params = app.refresh_params(cmd, &params);
-            let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            let r = in_document(app, p, |s| s.execute_as_in(agent, session, cmd, &params).map_err(|e| e.to_string()));
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
                 crate::tabs::pause_present(app);

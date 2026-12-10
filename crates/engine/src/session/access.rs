@@ -1,4 +1,4 @@
-use super::{DocState, Document, EngineError, NodeId, Result, Session, Value, json};
+use super::{DocState, Document, EngineError, NodeId, Result, Session, USER, Value, json};
 
 /// The file [`Session::bring_forward`] put in front for one request, and the tab to bring back.
 #[must_use = "pass it to `Session::put_back`"]
@@ -19,16 +19,45 @@ impl Session {
         self.document_selection_revision
     }
 
-    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`) or its path.
+    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`; a number or
+    /// its text), else its path, else its name when only one open file has it.
     pub fn document_uid(&self, target: &Value) -> Result<u64> {
-        let found = match target {
-            Value::Number(n) => n.as_u64().and_then(|id| self.docs.iter().find(|d| d.uid == id)),
-            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())),
+        let by_id = |id: u64| self.docs.iter().find(|d| d.uid == id).map(|d| d.uid);
+        let id = match target {
+            Value::Number(n) => n.as_u64(),
+            Value::String(t) => t.trim().parse::<u64>().ok(),
             _ => None,
         };
-        found
-            .map(|d| d.uid)
-            .ok_or_else(|| EngineError::Other(format!("no open document {target} (`document` takes an `id` from doc.list, or an open file's path)")))
+        if let Some(uid) = id.and_then(by_id) {
+            return Ok(uid);
+        }
+        if let Value::String(t) = target {
+            if let Some(d) = self.docs.iter().find(|d| d.path.as_deref() == Some(t.as_str())) {
+                return Ok(d.uid);
+            }
+            let named: Vec<u64> = self.docs.iter().filter(|d| d.doc.name == *t).map(|d| d.uid).collect();
+            match named.as_slice() {
+                [one] => return Ok(*one),
+                [] => {}
+                more => {
+                    let ids: Vec<String> = more.iter().map(u64::to_string).collect();
+                    return Err(EngineError::Other(format!(
+                        "{} open documents are named {t}: pass one of their ids ({})",
+                        more.len(),
+                        ids.join(", ")
+                    )));
+                }
+            }
+        }
+        let closed = id.and_then(|id| self.closed_docs.iter().rev().find(|(uid, _)| *uid == id)).map(|(_, who)| who.as_str());
+        Err(EngineError::Other(match closed {
+            Some(who) if Some(who) == self.caller_label() => format!("no open document {target}: this client closed it"),
+            Some(who) if who == USER => format!("no open document {target}: it was closed by the user"),
+            Some(who) => format!("no open document {target}: it was closed by another client ({who})"),
+            None => format!(
+                "no open document {target} (`document` takes an `id` from doc.list, an open file's path, or the name of the only open file that has it)"
+            ),
+        }))
     }
 
     /// Put open file `target` in front for one request (a control call naming its `document`),

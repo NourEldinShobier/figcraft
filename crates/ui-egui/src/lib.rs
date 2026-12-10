@@ -828,8 +828,9 @@ pub struct UiState {
     /// When (monotonic [`FrameClock`], seconds) open documents next get an autosave checkpoint.
     pub next_autosave: f64,
     /// With auto-save on: when (monotonic [`FrameClock`], seconds) files with unsaved changes are next saved, and
-    /// the revisions of those files it waits on (a change restarts the wait).
-    pub auto_save_at: Option<(f64, u64)>,
+    /// the revisions of those files it waits on (a change restarts the wait, but not for longer than
+    /// [`clock::AUTO_SAVE_MAX_WAIT_SECS`] since the first), and when the first of those changes came.
+    pub auto_save_at: Option<(f64, u64, f64)>,
     /// When (monotonic [`FrameClock`], seconds) the active file is next compared with the copy on disk.
     pub disk_check_at: f64,
     /// Files being encoded for auto-save on threads of their own (tab `uid`).

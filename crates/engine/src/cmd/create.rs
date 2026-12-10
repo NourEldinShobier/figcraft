@@ -497,10 +497,13 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     keep_fixed_text_height(cmd, doc, nid, p)?;
     // A family that isn't installed, or a `fontStyle` it lacks, draws in another face, the same as
     // `node.set` says.
-    let warnings = match get(p, "props") {
-        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_warnings(doc, &[nid], props),
-        _ => Vec::new(),
-    };
+    let mut warnings = Vec::new();
+    if let Some(Value::Object(props)) = get(p, "props") {
+        if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) {
+            warnings = super::edit::font_warnings(doc, &[nid], props);
+        }
+        warnings.extend(super::props::fill_fallback_warnings(doc, &[nid], props));
+    }
     if boolean(p, "select").unwrap_or(true) {
         ds.selection = vec![nid];
     }

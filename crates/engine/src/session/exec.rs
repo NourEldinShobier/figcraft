@@ -86,14 +86,54 @@ impl Session {
     /// none), or for the user (`None`): the comments it makes are signed with the agent's name and
     /// marked as an agent's, and the app shows where it works ([`Session::agent_presence_at`]).
     pub fn execute_as(&mut self, agent: Option<&str>, id: &str, params: &Value) -> Result<Value> {
+        self.execute_as_in(agent, None, id, params)
+    }
+
+    /// [`Session::execute_as`] for one connection of an agent: `session` is the label its server
+    /// gave it (client name plus a short per-connection suffix), so two agents of one client are
+    /// two callers for undo and for who owns an open file.
+    pub fn execute_as_in(&mut self, agent: Option<&str>, session: Option<&str>, id: &str, params: &Value) -> Result<Value> {
         let was = std::mem::replace(&mut self.agent, agent.map(cmd::comment::agent_author));
+        let was_session = std::mem::replace(&mut self.agent_session, agent.and(session).map(cmd::comment::agent_author));
         let before = agent.and_then(|_| self.agent_before());
+        let known: Vec<_> =
+            if agent.is_some() { self.docs.iter().map(|d| (d.uid, d.owner.clone(), d.user_touched, d.path.clone())).collect() } else { Vec::new() };
         let r = self.execute(id, params);
         if agent.is_some() {
             self.note_agent(before);
+            self.claim_new_docs(&known);
         }
         self.agent = was;
+        self.agent_session = was_session;
         r
+    }
+
+    /// Run `f` as the caller a request names, for what is looked up before its command runs (the
+    /// error for a closed `document` says whether this caller closed it).
+    pub fn as_caller<T>(&mut self, agent: Option<&str>, session: Option<&str>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.agent, agent.map(cmd::comment::agent_author));
+        let was_session = std::mem::replace(&mut self.agent_session, agent.and(session).map(cmd::comment::agent_author));
+        let r = f(self);
+        (self.agent, self.agent_session) = (was, was_session);
+        r
+    }
+
+    /// Who the running command is for: the label of the AI agent connection, `None` for the user.
+    pub fn caller_label(&self) -> Option<&str> {
+        self.agent.as_deref().map(|a| self.agent_session.as_deref().unwrap_or(a))
+    }
+
+    /// The files an agent command opened are the agent's. A file read again in place (`reload`) is a
+    /// new document with the path of one that went: it keeps that one's owner.
+    fn claim_new_docs(&mut self, known: &[(u64, Option<String>, bool, Option<String>)]) {
+        let Some(me) = self.caller_label().map(str::to_string) else { return };
+        let gone: Vec<_> = known.iter().filter(|k| !self.docs.iter().any(|d| d.uid == k.0)).collect();
+        for d in self.docs.iter_mut().filter(|d| !known.iter().any(|k| k.0 == d.uid)) {
+            match gone.iter().find(|g| g.3.is_some() && g.3 == d.path) {
+                Some(g) => (d.owner, d.user_touched) = (g.1.clone(), g.2),
+                None => d.owner = Some(me.clone()),
+            }
+        }
     }
 
     /// Whether the running command was started by an AI agent ([`Session::execute_as`] with a name,
@@ -106,6 +146,7 @@ impl Session {
     /// Run a command by id. Mutations become one undo step; a failure or panic leaves the document
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let id = crate::cmd::canonical_id(id);
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // `where`, `list`, `dryRun` and `keepSelection` work on every command: they are handled
         // first and the command runs (through here again) without them.
@@ -350,6 +391,12 @@ impl Session {
             return self.live_edit(uid, label);
         }
         let grouped = self.group_depth > 0;
+        let by = self.caller_label().unwrap_or_default().to_string();
+        if by.is_empty()
+            && let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid)
+        {
+            ds.user_touched = true;
+        }
         if let (Some(label), Some(ds)) = (label, self.docs.iter_mut().find(|d| d.uid == uid)) {
             // A group becomes one step at its end: its edits add to the step it already pushed,
             // so a long batch keeps one snapshot, not one per edit (#1099).
@@ -357,7 +404,7 @@ impl Session {
                 ds.history.redo.clear();
                 return;
             }
-            ds.push_undo(label, before, selection, page);
+            ds.push_undo(label, before, selection, page, &by);
             if grouped {
                 ds.history.group_step = Some(ds.history.undo.len());
             }

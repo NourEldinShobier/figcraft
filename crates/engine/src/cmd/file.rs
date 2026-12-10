@@ -196,7 +196,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             super::create::place_image
         ),
-        spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
+        spec!(
+            "file.close",
+            "Close tab",
+            "{index?, force? (discard unsaved changes), ifIdle? (close only a file with no unsaved changes that the user has not worked on; else leave it open, give up the caller's ownership and return {closed: false, reason}) → {closed}}; an AI agent closes only files it opened, or a clean file nobody owns, and an error names the owner otherwise",
+            false,
+            close
+        ),
         spec!(
             "file.refresh",
             "Refresh saved files",
@@ -500,15 +506,47 @@ fn vd_compat_param(cmd: &str, p: &Value) -> Result<Option<VdCompat>> {
     }
 }
 
+/// Files the closed-by log keeps.
+const CLOSED_LOG: usize = 32;
+
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let i = if get(p, "index").is_none() { s.active } else { req_index("file.close", p, "index")? };
     let Some(ds) = s.docs.get(i) else { return Err(bad("file.close", "no such document")) };
     // A branch tab's edits are in its main file already (which then has unsaved changes).
-    if ds.branch_of.is_none() && ds.is_dirty() && !boolean(p, "force").unwrap_or(false) {
+    let dirty = ds.branch_of.is_none() && ds.is_dirty();
+    let me = s.caller_label().map(str::to_string);
+    // An agent closes the files it opened, and a clean file nobody owns; not another agent's.
+    let refusal = me.as_deref().and_then(|me| match ds.owner.as_deref() {
+        Some(owner) if owner == me => None,
+        Some(owner) => Some(format!("it was opened by another client ({owner}); only that client or the user closes it")),
+        None if dirty => Some("it belongs to the user and has unsaved changes".to_string()),
+        None => None,
+    });
+    // `ifIdle` leaves a file alone that anything still needs, saying so, instead of failing.
+    let idle = boolean(p, "ifIdle").unwrap_or(false);
+    let kept = refusal.clone().or_else(|| (dirty || ds.user_touched).then(|| "it has unsaved changes or the user worked on it".to_string()));
+    if idle && let Some(why) = kept {
+        // A kept file is let go: a connection that ended must not own it for ever.
+        if me.is_some()
+            && ds.owner == me
+            && let Some(ds) = s.docs.get_mut(i)
+        {
+            ds.owner = None;
+        }
+        return Ok(json!({"closed": false, "reason": why}));
+    }
+    if let Some(why) = refusal {
+        return Err(EngineError::Disabled("file.close".into(), format!("document {} stays open: {why}", ds.uid)));
+    }
+    if dirty && !boolean(p, "force").unwrap_or(false) {
         s.request_ui("dialog.unsaved", json!({"index": i}));
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
+    s.closed_docs.push_back((uid, me.unwrap_or_else(|| crate::session::USER.to_string())));
+    if s.closed_docs.len() > CLOSED_LOG {
+        s.closed_docs.pop_front();
+    }
     cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
@@ -516,7 +554,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     // Removing a tab before the active one shifts its index; keep the same document selected.
     s.active = active_uid.and_then(|a| s.docs.iter().position(|d| d.uid == a)).unwrap_or(i.min(s.docs.len().saturating_sub(1)));
     crate::branches::close_tabs(s, uid, None);
-    ok()
+    if idle { Ok(json!({"closed": true})) } else { ok() }
 }
 
 #[cfg(test)]

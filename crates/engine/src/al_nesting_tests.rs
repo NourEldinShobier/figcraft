@@ -301,8 +301,10 @@ fn fill_and_hug_stay_coherent() {
     s.execute("layout.remove", &json!({"ids": [n.inner]})).unwrap();
     assert_eq!(sizing(&s, n.y), (Sizing::Fixed, Sizing::Fixed));
     assert_eq!(sizing(&s, n.inner), (Sizing::Fill, Sizing::Fixed));
-    // Fill without an auto layout parent is refused.
-    assert!(s.execute("node.set", &json!({"id": n.y, "props": {"sizingH": "fill"}})).is_err());
+    // Fill without an auto layout parent takes the parent's size, says so and stays fixed.
+    let out = s.execute("node.set", &json!({"id": n.y, "props": {"sizingH": "fill"}})).unwrap();
+    assert!(out["warnings"].is_array(), "{out}");
+    assert_eq!(sizing(&s, n.y).0, Sizing::Fixed);
 }
 
 #[test]

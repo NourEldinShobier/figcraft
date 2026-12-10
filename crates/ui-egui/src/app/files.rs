@@ -1,6 +1,6 @@
 use super::{
-    AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, Arc, DialogFuture, FigApp, OsStr, Path, PathBuf, PendingDialog, PickFuture, Picked, Poll,
-    RepaintWaker, Services, TaskContext, Value, Waker, dialogs, i18n, json, repaint_in, windows,
+    AUTO_SAVE_MAX_WAIT_SECS, AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, Arc, DialogFuture, FigApp, OsStr, Path, PathBuf, PendingDialog,
+    PickFuture, Picked, Poll, RepaintWaker, Services, TaskContext, Value, Waker, dialogs, i18n, json, repaint_in, windows,
 };
 use crate::Delivery;
 use figcraft_engine::cmd::file::FileSnapshot;
@@ -344,11 +344,15 @@ impl FigApp {
         match changes {
             None => self.ui.auto_save_at = None,
             Some(changes) => {
+                // Each change restarts the wait, but edits that never pause for AUTO_SAVE_SECS (several
+                // agents at work) must not keep the file from being written: the first one sets a deadline.
+                let since = self.ui.auto_save_at.map_or(now, |(_, _, since)| since);
                 let at = match self.ui.auto_save_at {
-                    Some((at, c)) if c == changes && failed.is_none() => at,
-                    _ => now + if failed.is_some() { AUTO_SAVE_RETRY_SECS } else { AUTO_SAVE_SECS },
+                    Some((at, c, _)) if c == changes && failed.is_none() => at,
+                    _ if failed.is_some() => now + AUTO_SAVE_RETRY_SECS,
+                    _ => (now + AUTO_SAVE_SECS).min(since + AUTO_SAVE_MAX_WAIT_SECS),
                 };
-                self.ui.auto_save_at = Some((at, changes));
+                self.ui.auto_save_at = Some((at, changes, since));
                 if now < at || self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some()) {
                     // Due but busy: look again in a second.
                     repaint_in(ctx, if now < at { at - now } else { 1.0 });
@@ -373,7 +377,7 @@ impl FigApp {
                             Ok(h) => self.ui.auto_saving.push((uid, h)),
                             Err(e) => {
                                 failed.get_or_insert(e.to_string());
-                                self.ui.auto_save_at = Some((now + AUTO_SAVE_RETRY_SECS, changes));
+                                self.ui.auto_save_at = Some((now + AUTO_SAVE_RETRY_SECS, changes, now));
                             }
                         }
                     }

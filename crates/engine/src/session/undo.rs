@@ -116,12 +116,34 @@ impl Session {
         Ok(())
     }
 
+    /// The undo (or redo) of an AI agent refuses a step another agent made: the history is one
+    /// stack per file, so it would take that agent's work away. The user's own undo always works.
+    /// Checks the `n` newest steps, so a command that takes several refuses before the first.
+    pub(crate) fn refuse_foreign_steps(&self, redo: bool, n: usize) -> Result<()> {
+        let (Some(me), Ok(ds)) = (self.caller_label(), self.ds()) else { return Ok(()) };
+        let stack = if redo { &ds.history.redo } else { &ds.history.undo };
+        match stack.iter().rev().take(n).find(|e| !e.by.is_empty() && e.by != me) {
+            Some(e) if !self.live_doc(ds.uid) => {
+                let (cmd, verb) = if redo { ("edit.redo", "redo") } else { ("edit.undo", "undo") };
+                Err(EngineError::Disabled(
+                    cmd.into(),
+                    format!(
+                        "the step \"{}\" was made by another client, {}: a {verb} would take its work away. Ask it to {verb} it, or {verb} it in the window (changesets reverts one agent's layers)",
+                        e.label, e.by
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn undo(&mut self) -> Result<bool> {
         textpreview::end(self);
         // While the pen draws, undo works on the anchors of its path (#1745).
         if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_undo()? {
             return Ok(true);
         }
+        self.refuse_foreign_steps(false, 1)?;
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
@@ -145,8 +167,15 @@ impl Session {
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let redo =
-            HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page, time: e.time, kind: e.kind };
+        let redo = HistoryEntry {
+            label: e.label.clone(),
+            doc: ds.doc.clone(),
+            selection: ds.selection.clone(),
+            page: ds.page,
+            time: e.time,
+            kind: e.kind,
+            by: e.by.clone(),
+        };
         ds.doc = e.doc;
         cmd::facilitate::keep(&redo.doc, &mut ds.doc);
         ds.history.redo.push(redo);
@@ -172,6 +201,7 @@ impl Session {
         if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_redo()? {
             return Ok(true);
         }
+        self.refuse_foreign_steps(true, 1)?;
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
@@ -194,8 +224,15 @@ impl Session {
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let undo =
-            HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page, time: e.time, kind: e.kind };
+        let undo = HistoryEntry {
+            label: e.label.clone(),
+            doc: ds.doc.clone(),
+            selection: ds.selection.clone(),
+            page: ds.page,
+            time: e.time,
+            kind: e.kind,
+            by: e.by.clone(),
+        };
         ds.doc = e.doc;
         cmd::facilitate::keep(&undo.doc, &mut ds.doc);
         ds.history.undo.push(undo);

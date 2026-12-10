@@ -124,6 +124,9 @@ fn revert_to(s: &mut Session, p: &Value) -> Result<Value> {
     if kinds.get(lo..hi).is_some_and(|k| k.iter().any(|(_, kind)| *kind == "restore")) {
         return Err(bad(CMD, "the range crosses a version restore; use version.restore to go back further"));
     }
+    // Up front: a refusal halfway would leave the undo and redo stacks moved under a restored document.
+    s.refuse_foreign_steps(false, applied.saturating_sub(target))?;
+    s.refuse_foreign_steps(true, target.saturating_sub(applied))?;
     let before = doc_hash(&s.ds()?.doc);
     for _ in target..applied {
         if !s.undo()? {

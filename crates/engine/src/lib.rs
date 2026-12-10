@@ -188,6 +188,12 @@ pub struct Session {
     /// The AI agent the running command is for ([`Session::execute_as`]), as comments are signed
     /// (`"Claude (agent)"`); `None` for the user.
     pub agent: Option<String>,
+    /// The label of the MCP connection the running agent command came from (client name plus a
+    /// short per-connection suffix), when the server gave one: it tells two agents of one client
+    /// apart for undo and for who owns an open file. `None`: the label is `agent`.
+    pub(crate) agent_session: Option<String>,
+    /// The last files closed, newest last, with who closed them: a later call that names one says so.
+    pub(crate) closed_docs: std::collections::VecDeque<(u64, String)>,
     /// The owner label (`as`) of the call that is running: who edits a layer locked by an owner.
     pub(crate) actor: String,
     /// Whether a dry run or a preview is executing: what it does is rolled back, so a command that
@@ -209,6 +215,8 @@ impl Default for Session {
 mod a11y_keys_tests;
 #[cfg(test)]
 mod adjust_tests;
+#[cfg(test)]
+mod agent_ownership_tests;
 #[cfg(test)]
 mod agent_presence_tests;
 #[cfg(test)]

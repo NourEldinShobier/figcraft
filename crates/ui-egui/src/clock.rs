@@ -10,6 +10,10 @@ pub const AUTO_SAVE_SECS: f64 = 3.0;
 
 pub(crate) const AUTO_SAVE_RETRY_SECS: f64 = 60.0;
 
+/// The longest a changed file waits for its auto-save while edits keep arriving closer together than
+/// [`AUTO_SAVE_SECS`] (several agents at work): each change restarts the wait, up to this.
+pub(crate) const AUTO_SAVE_MAX_WAIT_SECS: f64 = 30.0;
+
 /// How long a toast shows (seconds).
 pub(crate) const TOAST_SECS: f64 = 3.0;
 

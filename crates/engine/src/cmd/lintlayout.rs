@@ -3,7 +3,7 @@
 //! tap targets that are too small, and positions off the pixel grid. Each finding can carry a
 //! `fix`: a ready command for `run_command`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Document, Node, NodeId, NodeKind};
 use figcraft_geom::{Rect, transform_rect_bbox};
@@ -25,12 +25,16 @@ const EPS: f64 = 0.01;
 /// Frames at most this wide are phones: tap targets there need 44, elsewhere 24.
 const MOBILE_WIDTH: f64 = 500.0;
 const HINTS: [&str; 10] = ["button", "btn", "link", "tab", "toggle", "switch", "checkbox", "radio", "chip", "cta"];
+/// A container of shapes at most this big on each side is one icon: its parts overlap by design.
+const ICON: f64 = 64.0;
+/// Rows of `byParent`.
+const PARENTS: usize = 50;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "lint.layout",
         "Find layout defects",
-        "{root? (a layer: only its subtree), page? (id, name or \"all\"; default the open page), checks? (any of overlap, misaligned, uneven-gap, tiny-target, off-grid; default all but off-grid), grid? (off-grid step, default 4), limit? (findings listed, default 100)}  looks at the visible layers of each non-auto-layout container → {total, listed, truncated?, findings: [{check, ids, message, fix?: {command, params}}]}. overlap: siblings that intersect with neither inside the other; misaligned: edges or centres 0-4 px from a shared line (fix: align.*); uneven-gap: a row or column of 3+ whose gaps differ by up to 4 px (fix: distribute.*); tiny-target: frames, components and instances with a button-like name, or any layer with interactions, under 24x24 (44x44 in frames up to 500 wide) (fix: node.set size); off-grid: x/y not a multiple of `grid` (fix: node.set x/y)",
+        "{root? (a layer: only its subtree), page? (id, name or \"all\"; default the open page), checks? (any of overlap, misaligned, uneven-gap, tiny-target, off-grid; default all but off-grid), grid? (off-grid step, default 4), limit? (findings listed, default 100), depth? (levels of layers below each root: 1 = only its direct children), scope? (\"top-level\" = depth 1, or \"all\")}  looks at the visible layers of each non-auto-layout container → {total, byParent: [{parent, name, count}] (most first, up to 50), listed, truncated?, findings: [{check, ids, message, fix?: {command, params}}]}. overlap: siblings that intersect with neither inside the other (not inside one icon, vector drawing, boolean or instance); misaligned: edges or centres 0-4 px from a shared line (fix: align.*); uneven-gap: a row or column of 3+ whose gaps differ by up to 4 px (fix: distribute.*); tiny-target: frames, components and instances with a button-like name, or any layer with interactions, under 24x24 (44x44 in frames up to 500 wide) (fix: node.set size); off-grid: x/y not a multiple of `grid` (fix: node.set x/y)",
         false,
         lint_layout
     )]
@@ -61,6 +65,16 @@ fn lint_layout(s: &mut Session, p: &Value) -> Result<Value> {
             set
         }
     };
+    let depth = match get(p, "depth") {
+        None => None,
+        Some(v) => Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad(CMD, "`depth` must be an integer, 1 or more"))?),
+    };
+    let depth = match get(p, "scope").map(|v| v.as_str()) {
+        None | Some(Some("all")) => depth.unwrap_or(u64::MAX),
+        Some(Some("top-level")) if depth.is_none() => 1,
+        Some(Some("top-level")) => return Err(bad(CMD, "pass `depth` or `scope: \"top-level\"`, not both")),
+        Some(_) => return Err(bad(CMD, "`scope` must be \"top-level\" or \"all\"")),
+    };
     let roots = match opt_id(CMD, p, "root")? {
         Some(r) => vec![r],
         None => super::edit::structure_find::pages(s, CMD, p)?,
@@ -68,8 +82,9 @@ fn lint_layout(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc()?;
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
-    while let Some(id) = stack.pop() {
+    // (layer, levels below its root, inside an icon or vector drawing)
+    let mut stack: Vec<(NodeId, u64, bool)> = roots.iter().rev().map(|r| (*r, 0, false)).collect();
+    while let Some((id, level, in_drawing)) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
@@ -78,19 +93,32 @@ fn lint_layout(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let instance = matches!(n.kind, NodeKind::Instance { .. });
-        if !instance {
-            stack.extend(n.children.iter().rev().copied());
+        let in_drawing = in_drawing || single_drawing(doc, n);
+        let enter = !instance && level < depth;
+        if enter {
+            stack.extend(n.children.iter().rev().map(|c| (*c, level.saturating_add(1), in_drawing)));
         }
         if checks.contains("tiny-target") {
             tiny_target(doc, n, &mut out);
         }
-        if n.kind.is_container() && !instance {
-            container(doc, n, &checks, grid, &mut out);
+        if n.kind.is_container() && enter {
+            container(doc, n, &checks, grid, !in_drawing, &mut out);
         }
     }
     let total = out.len();
+    let mut counts: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for parent in out.iter().filter_map(|f| f["ids"][0].as_u64().and_then(|i| doc.node(NodeId(i))).and_then(|n| n.parent)) {
+        *counts.entry(parent).or_default() += 1;
+    }
+    let mut counts: Vec<(NodeId, usize)> = counts.into_iter().collect();
+    counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let by_parent: Vec<Value> = counts
+        .into_iter()
+        .take(PARENTS)
+        .map(|(id, count)| json!({"parent": id, "name": doc.node(id).map(|n| n.name.as_str()), "count": count}))
+        .collect();
     out.truncate(limit);
-    let mut r = json!({"total": total, "listed": out.len(), "findings": out});
+    let mut r = json!({"total": total, "byParent": by_parent, "listed": out.len(), "findings": out});
     if total > limit {
         r["truncated"] = json!(true);
     }
@@ -146,7 +174,30 @@ struct Item<'a> {
     r: Rect,
 }
 
-fn container(doc: &Document, parent: &Node, checks: &BTreeSet<&str>, grid: f64, out: &mut Vec<Value>) {
+/// Whether the layers in `n` are parts of one picture, so they overlap on purpose: a boolean, a
+/// frame, group or component of vector paths, or an icon-sized one of any shapes.
+fn single_drawing(doc: &Document, n: &Node) -> bool {
+    if matches!(n.kind, NodeKind::BooleanOp { .. }) {
+        return true;
+    }
+    if !matches!(n.kind, NodeKind::Frame | NodeKind::Group | NodeKind::Component { .. }) || n.children.is_empty() {
+        return false;
+    }
+    let icon = n.width <= ICON && n.height <= ICON;
+    let mut stack = n.children.clone();
+    while let Some(id) = stack.pop() {
+        let Some(c) = doc.node(id) else { continue };
+        match c.kind {
+            NodeKind::Vector { .. } | NodeKind::BooleanOp { .. } => {}
+            NodeKind::Group => stack.extend(c.children.iter().copied()),
+            NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Line if icon => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn container(doc: &Document, parent: &Node, checks: &BTreeSet<&str>, grid: f64, overlaps: bool, out: &mut Vec<Value>) {
     // Auto layout places its children itself; absolute ones are decoration.
     if parent.layout.is_some() {
         return;
@@ -168,7 +219,7 @@ fn container(doc: &Document, parent: &Node, checks: &BTreeSet<&str>, grid: f64, 
     if items.len() < 2 {
         return;
     }
-    if checks.contains("overlap") {
+    if overlaps && checks.contains("overlap") {
         overlap(&items, out);
     }
     if checks.contains("misaligned") {
@@ -401,6 +452,32 @@ mod tests {
         let r = lint(&mut s, "off-grid");
         assert_eq!(r["findings"][0]["ids"], json!([a]), "{r}");
         assert_eq!(r["findings"][0]["fix"]["params"]["props"], json!({"x": 12.0, "y": 8.0}));
+    }
+
+    #[test]
+    fn overlaps_inside_one_icon_are_skipped_and_depth_stops_at_the_top_level() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 1000.0);
+        let page = s.page().unwrap();
+        let b = s.doc_mut().unwrap().create(page, NodeKind::Frame, "G", 900.0, 100.0, 400.0, 400.0).unwrap();
+        let icon = s.doc_mut().unwrap().create(a, NodeKind::Frame, "Icon", 500.0, 500.0, 24.0, 24.0).unwrap();
+        rect(&mut s, icon, "p", 0.0, 0.0, 16.0, 16.0);
+        rect(&mut s, icon, "q", 8.0, 8.0, 16.0, 16.0);
+        rect(&mut s, a, "A", 0.0, 0.0, 100.0, 100.0);
+        rect(&mut s, a, "B", 60.0, 60.0, 100.0, 100.0);
+
+        let r = lint(&mut s, "overlap");
+        // The two top-level frames, and A with B; nothing from inside the icon.
+        assert_eq!(r["total"], json!(2), "{r}");
+        assert!(r["byParent"].as_array().unwrap().iter().any(|p| p["parent"] == json!(a) && p["count"] == json!(1)), "{r}");
+        for params in [json!({"checks": ["overlap"], "scope": "top-level"}), json!({"checks": ["overlap"], "depth": 1})] {
+            let r = s.execute("lint.layout", &params).unwrap();
+            assert_eq!(r["total"], json!(1), "{r}");
+            assert_eq!(r["findings"][0]["ids"], json!([a, b]), "{r}");
+        }
+        for junk in [json!({"depth": 0}), json!({"scope": "deep"}), json!({"depth": 2, "scope": "top-level"})] {
+            assert!(s.execute("lint.layout", &junk).is_err(), "{junk}");
+        }
     }
 
     #[test]

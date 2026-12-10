@@ -304,7 +304,7 @@ fn the_new_tools_are_registered_read_only_and_documented() {
     for row in [
         "| `find_nodes {",
         r"| `get_nodes {ids \| where \| list, depth?, fields?, limit?, documents?}` |",
-        r"| `contact_sheet {ids \| where \| list, scale?, columns?, maxSize?}` |",
+        r"| `contact_sheet {ids \| where \| list \| items, scale?, columns?, maxSize?}` |",
     ] {
         assert!(docs.contains(row), "docs/mcp.md has no row {row}");
     }

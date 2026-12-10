@@ -9,7 +9,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "doc.status",
         "Document status",
-        "{}  → [{index, id, name, path?, dirty, changedOnDisk (the file changed on disk since this tab read or saved it), lastSavedMs (the file's modification time, Unix milliseconds; null without a file), active}]: read-only; `path` as in doc.list, only for the user's own scripts, not AI agents or plugins",
+        "{}  → [{index, id, name, path?, dirty, changedOnDisk (the file changed on disk since this tab read or saved it), lastSavedMs (the file's modification time, Unix milliseconds; null without a file or when the file is outside the folders this caller may read), hasFile, saved (has a file and no unsaved changes), autoSave (`ok`, `untitled` (no file: auto-save skips it until it is saved with a path) or `outside` (its file is outside the folders this caller may write; the app window's own auto-save may still write it)), owner? (the agent connection that opened it), mine? (the caller is that connection; only with owner)}]: read-only; `path` as in doc.list, only for the user's own scripts, not AI agents or plugins",
         false,
         |s, _| {
             // Where the files are on disk is the user's: an agent gets their names (#1117).
@@ -33,8 +33,19 @@ pub fn specs() -> Vec<CommandSpec> {
                             "dirty": d.is_dirty(),
                             "changedOnDisk": d.changed_on_disk(),
                             "lastSavedMs": saved,
+                            "hasFile": d.path.is_some(),
+                            "saved": d.path.is_some() && !d.is_dirty(),
+                            "autoSave": match d.path.as_deref() {
+                                None => "untitled",
+                                Some(p) if !crate::file_access::allowed(p, crate::file_access::Access::Write) => "outside",
+                                Some(_) => "ok",
+                            },
                             "active": i == s.active,
                         });
+                        if let Some(owner) = &d.owner {
+                            e["owner"] = json!(owner);
+                            e["mine"] = json!(s.caller_label() == Some(owner.as_str()));
+                        }
                         if paths {
                             e["path"] = json!(d.path);
                         }

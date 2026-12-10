@@ -674,12 +674,13 @@ fn tools() -> Vec<Value> {
         tool(
             "contact_sheet",
             "Contact sheet",
-            "One PNG with many frames side by side to compare them at a glance: each layer rendered on its own, laid out in a grid on a dark background, with its index number (1, 2, 3 ...) in a box at its corner. Returns the image and a JSON legend {frames: [{index, id, name, width, height}], columns, scale, width, height, truncated?, failed?}. Name the layers with `ids`, `where` (the node.find filters) or `list` (a saved list), exactly one of them; at most 64 are drawn (`truncated` says how many were left out). Read-only: nothing is selected and the view does not move. Use screenshot for one layer at full size.",
+            "One PNG with many frames side by side to compare them at a glance: each layer rendered on its own, laid out in a grid on a dark background, with its index number (1, 2, 3 ...) in a box at its corner. Returns the image and a JSON legend {frames: [{index, id, name, width, height}], columns, scale, width, height, truncated?, failed?}. Name the layers with `ids`, `where` (the node.find filters), `list` (a saved list) or `items` ([{document, id}], layers from several open files; each legend row then has its `document`), exactly one of them; at most 64 are drawn (`truncated` says how many were left out). Read-only: nothing is selected and the view does not move. Use screenshot for one layer at full size.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to draw, in this order"),
                     "where": where_schema(),
                     "list": string("A saved list of layers (list.save)"),
+                    "items": json!({"type": "array", "items": {"type": "object", "properties": {"document": {"type": ["integer", "string"]}, "id": {"type": ["integer", "string"]}}, "required": ["document", "id"]}, "description": "Layers from several open files, in this order"}),
                     "scale": json!({"type": "number", "minimum": 0.02, "maximum": 1, "description": "Pixel scale of each frame (default 0.25); smaller when the sheet would pass maxSize"}),
                     "columns": json!({"type": "integer", "minimum": 1, "maximum": 16, "description": "Frames per row (default 4)"}),
                     "maxSize": json!({"type": "integer", "minimum": 64, "maximum": 8192, "description": "Longest side of the sheet in pixels (default 2400)"}),
@@ -767,7 +768,7 @@ fn tools() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Look at the design: renders the given layers (or the whole current page, with its background) to PNG and returns it as image content, plus its size and the scale used. The image is scaled down to fit `maxSize` pixels. With `window: true` (or a window id from `inspect_ui`'s `windows`) and an attached app, captures that app window including the UI instead.",
+            "Look at the design: renders the given layers (or the whole current page, with its background) to PNG and returns it as image content, plus its size and the scale used. The image is scaled down to fit `maxSize` pixels. With `document` another open file is rendered offscreen without coming to the front (not with `window`). With `window: true` (or a window id from `inspect_ui`'s `windows`) and an attached app, captures that app window including the UI instead.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to render (default: the whole current page)"),
@@ -804,8 +805,20 @@ fn tools() -> Vec<Value> {
             obj(json!({"path": string("Output .figcraft path, or a .fig path for an experimental export copy")}), &[]),
             false,
         ),
-        tool("undo", "Undo", "Undo the last change (one command, batch or gesture). Returns {undone: bool}.", empty(), false),
-        tool("redo", "Redo", "Redo the last undone change. Returns {redone: bool}.", empty(), false),
+        tool(
+            "undo",
+            "Undo",
+            "Undo the last change (one command, batch or gesture). Returns {undone: bool}. The history is one stack per file: it is refused, naming the other client, when the newest step was made by another agent connection (the user's own undo in the window always works); pass `ifRev` to also refuse when anything changed since your last read, and use `changesets` to revert only your own layers.",
+            empty(),
+            false,
+        ),
+        tool(
+            "redo",
+            "Redo",
+            "Redo the last undone change. Returns {redone: bool}. Refused, naming the other client, when that step was made by another agent connection.",
+            empty(),
+            false,
+        ),
         tool(
             "pointer",
             "Pointer gesture",
@@ -1017,7 +1030,7 @@ fn tools() -> Vec<Value> {
         tool(
             "diagnostics",
             "Diagnostics",
-            "Which backend this server talks to and what it has open: {backend, attached, mcpServer: {pid}, documents: [{index, id, name, path, dirty, changedOnDisk, lastSaved, active}]}. `attached` is true when the FigCraft app is driven (edits show in its window), false for a detached headless copy. `changedOnDisk`: the file changed on disk since the document was read or saved. `lastSaved` is the file's modification time (ISO 8601 UTC), null without a file. `path` is null for an untitled document and for AI agents (the app keeps file locations from them). `target` is the document later calls act on (see use_document; null: the file in front) and `autoSave` whether the app saves files by itself. Use it when edits do not show up or a save is refused.",
+            "Which backend this server talks to and what it has open: {backend, attached, mcpServer: {pid}, documents: [{index, id, name, path, owner, untitled, hasFile, saved, dirty, changedOnDisk, lastSaved, autoSaveNote, active}]}. `attached` is true when the FigCraft app is driven (edits show in its window), false for a detached headless copy. `changedOnDisk`: the file changed on disk since the document was read or saved. `lastSaved` is the file's modification time (ISO 8601 UTC), null without a file or for a file outside your folders. `untitled` and `hasFile` say whether the document has a file, `saved` that it has one and no unsaved changes, and `autoSaveNote` says plainly what saving cannot do: auto-save skips an untitled file; save_file is refused for a file outside the folders you may write, though the app window's own auto-save may still write it. `owner` is the agent connection that opened it (only that connection, or the user, closes it; a connection that ends closes the clean files it opened). `path` is null for an untitled document and for AI agents (the app keeps file locations from them). `target` is the document later calls act on (see use_document; null: the file in front) and `autoSave` whether the app saves files by itself. Use it when edits do not show up or a save is refused.",
             empty(),
             true,
         ),
@@ -1282,9 +1295,9 @@ fn tools() -> Vec<Value> {
         tool(
             "lint_layout",
             "Find layout defects",
-            "Layout defects among sibling layers (engine `lint.layout`), so you can check a design without a screenshot: {total, listed, truncated?, findings: [{check, ids, message, fix?: {command, params}}]}. Checks: overlap (siblings that intersect, neither inside the other; auto-layout children and absolute-positioned layers are skipped), misaligned (edges or centres 0-4 px from a shared line), uneven-gap (a row or column of 3+ layers whose gaps differ by up to 4 px), tiny-target (button-like frames, components and instances, or layers with interactions, under 24x24, or 44x44 in frames up to 500 wide), off-grid (x/y not a multiple of `grid`; only when named). Run a finding's `fix` with run_command (align.*, distribute.*, node.set). Limited to `root` (a layer) or `page` (id, name or \"all\"; default the open page).",
+            "Layout defects among sibling layers (engine `lint.layout`), so you can check a design without a screenshot: {total, byParent: [{parent, name, count}], listed, truncated?, findings: [{check, ids, message, fix?: {command, params}}]}. Read `byParent` first on a big page, then narrow with `root`, `depth` or `scope`. Checks: overlap (siblings that intersect, neither inside the other; auto-layout children, absolute-positioned layers and the insides of one icon, vector drawing, boolean or instance are skipped), misaligned (edges or centres 0-4 px from a shared line), uneven-gap (a row or column of 3+ layers whose gaps differ by up to 4 px), tiny-target (button-like frames, components and instances, or layers with interactions, under 24x24, or 44x44 in frames up to 500 wide), off-grid (x/y not a multiple of `grid`; only when named). Run a finding's `fix` with run_command (align.*, distribute.*, node.set). Limited to `root` (a layer) or `page` (id, name or \"all\"; default the open page).",
             obj(
-                json!({"root": id_schema("Only this layer and what is inside it"), "page": string("A page id or name, or \"all\" (default: the open page)"), "checks": json!({"type": "array", "items": {"type": "string", "enum": ["overlap", "misaligned", "uneven-gap", "tiny-target", "off-grid"]}, "description": "Checks to run (default: all but off-grid)"}), "grid": int("off-grid step in px (default 4)"), "limit": int("Findings to list (default 100, up to 5000)")}),
+                json!({"root": id_schema("Only this layer and what is inside it"), "page": string("A page id or name, or \"all\" (default: the open page)"), "checks": json!({"type": "array", "items": {"type": "string", "enum": ["overlap", "misaligned", "uneven-gap", "tiny-target", "off-grid"]}, "description": "Checks to run (default: all but off-grid)"}), "grid": int("off-grid step in px (default 4)"), "limit": int("Findings to list (default 100, up to 5000)"), "depth": int("Levels of layers below each root to look at (1 = only its direct children; default all)"), "scope": json!({"type": "string", "enum": ["top-level", "all"], "description": "\"top-level\" compares only the top-level layers (same as depth 1)"})}),
                 &[],
             ),
             true,
@@ -1355,11 +1368,12 @@ fn tools() -> Vec<Value> {
         tool(
             "run_script",
             "Write to the canvas by code",
-            "Write to the canvas by code: one call runs a Rhai script (engine `script.run`) with loops, conditions and reads, as ONE undo step; when the script throws or any command fails, nothing is changed. Host functions: `cmd(id, #{params})` runs any engine command (list_commands) and returns its result as a map, e.g. `cmd(\"node.create\", #{type: \"frame\", width: 100, height: 60}).id` (a failing command stops the script, `try { ... } catch (e) { ... }` handles it); `find(#{filters})` returns the ids node.find finds as an array (up to 1000: narrow the filters when more match); `get(id)` returns the layer as a map; `log(text)` adds a line to `logs`. The last expression is the result `value`. Maps are `#{x: 10, name: \"A\"}`, ids are integers, `for i in 0..5 { }`, `if`, `let`, `fn` work as in Rust. No files, no import, no eval, no clock; at most `maxOperations` operations (default 200000, up to 5000000) and 10000 commands. Returns {value, logs, created: [ids], changed, deleted, commands, operations}; with `dryRun` {dryRun, wouldChange, created, deleted, count, result} and the file untouched. An error names the line and column and shows that line. Examples: create 5 frames: `for i in 0..5 { cmd(\"node.create\", #{type: \"frame\", name: \"Card \" + i, x: i * 220, y: 0, width: 200, height: 120}); }`; recolour every layer named Button: `for id in find(#{name: \"Button\"}) { cmd(\"node.set\", #{ids: [id], props: #{fills: [#{type: \"solid\", color: \"#2563EB\"}]}}); }`.",
+            "Write to the canvas by code: one call runs a Rhai script (engine `script.run`) with loops, conditions and reads, as ONE undo step; when the script throws or any command fails, nothing is changed. Host functions: `cmd(id, #{params})` runs any engine command (list_commands) and returns its result as a map, e.g. `cmd(\"node.create\", #{type: \"frame\", width: 100, height: 60}).id` (a failing command stops the script, `try { ... } catch (e) { ... }` handles it); `find(#{filters})` returns the ids node.find finds as an array (up to 1000: narrow the filters when more match); `get(id)` returns the layer as a map; `log(text)` adds a line to `logs`. The last expression is the result `value`. Maps are `#{x: 10, name: \"A\"}`, ids are integers, `for i in 0..5 { }`, `if`, `let`, `fn` work as in Rust. No files, no import, no eval, no clock; at most `maxOperations` operations (default 200000, up to 5000000), `timeoutMs` milliseconds (default 20000, up to 60000) and 10000 commands. Returns {value, logs, created: [ids], changed, deleted, commands, operations}; with `dryRun` {dryRun, wouldChange, created, deleted, count, result} and the file untouched. An error names the line and column and shows that line. Examples: create 5 frames: `for i in 0..5 { cmd(\"node.create\", #{type: \"frame\", name: \"Card \" + i, x: i * 220, y: 0, width: 200, height: 120}); }`; recolour every layer named Button: `for id in find(#{name: \"Button\"}) { cmd(\"node.set\", #{ids: [id], props: #{fills: [#{type: \"solid\", color: \"#2563EB\"}]}}); }`.",
             obj(
                 json!({
                     "code": string("The Rhai script (at most 100000 bytes)"),
                     "maxOperations": json!({"type": "integer", "minimum": 1, "maximum": 5_000_000, "description": "Operation budget (default 200000); a script that exceeds it fails and changes nothing"}),
+                    "timeoutMs": json!({"type": "integer", "minimum": 1, "maximum": 60_000, "description": "Time budget in milliseconds (default 20000); a script that exceeds it fails and changes nothing"}),
                     "dryRun": boolean("Run the script, report what it would change and undo it"),
                 }),
                 &["code"],
@@ -1416,7 +1430,8 @@ struct InDocument<'a> {
 impl Backend for InDocument<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
         if let Some(o) = params.as_object_mut() {
-            o.insert("document".into(), self.document.clone());
+            // A call that already names its file (an item of `contact_sheet`) keeps it.
+            o.entry("document").or_insert_with(|| self.document.clone());
         }
         self.inner.call(method, params)
     }
@@ -1784,6 +1799,11 @@ pub(crate) fn oversize(name: &str, r: &ToolResult) -> Option<String> {
     ))
 }
 
+/// A document id given as text ("3") as the number the engine lists; anything else as it is.
+fn document_id(d: &Value) -> Value {
+    d.as_str().and_then(|s| s.trim().parse::<u64>().ok()).map_or_else(|| d.clone(), |n| json!(n))
+}
+
 /// Whether `d` can name an open file: an id, or a path or name.
 fn valid_document(d: &Value) -> bool {
     d.is_u64() || d.as_str().is_some_and(|s| !s.is_empty())
@@ -1818,10 +1838,14 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &mut Map<String, Value>) -> Resu
     };
     let r = run_guarded(&mut InDocument { inner: &mut *b, document: document.clone() }, name, a, Some(&document), if_rev);
     // A target whose tab was closed would fail every call: say so and go back to the tab in front.
-    if r.is_err() && by_target && status_row(b, Some(&document)).is_none() {
+    if let Err(e) = &r
+        && by_target
+        && status_row(b, Some(&document)).is_none()
+    {
         b.set_target(None);
+        // The engine's error says who closed it.
         return Err(format!(
-            "the target document {document} is no longer open; the target is cleared, so calls act on the file in front again (use_document sets another)"
+            "the target document {document} is no longer open ({e}); the target is cleared, so calls act on the file in front again (use_document sets another)"
         ));
     }
     r
@@ -1902,7 +1926,8 @@ fn run_guarded(b: &mut dyn Backend, name: &str, a: &Map<String, Value>, doc: Opt
 fn across_documents(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>, documents: &Value) -> Result<ToolResult, String> {
     let rows = exec(b, "doc.list", json!({}))?;
     let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
-    let name_of = |id: &Value| rows.iter().find(|r| r.get("id") == Some(id)).and_then(|r| r.get("name")).cloned().unwrap_or(Value::Null);
+    let name_of =
+        |id: &Value| rows.iter().find(|r| r.get("id") == Some(&document_id(id))).and_then(|r| r.get("name")).cloned().unwrap_or(Value::Null);
     let wanted: Vec<Value> = match documents {
         Value::String(s) if s == "all" => rows.iter().filter_map(|r| r.get("id").cloned()).collect(),
         Value::Array(list) if list.iter().all(valid_document) => list.clone(),
@@ -2063,12 +2088,14 @@ fn run_tool(b: &mut dyn Backend, name: &str, a: &Map<String, Value>, doc_target:
         "audit_tokens" => exec(b, "lint.tokens", pick(a, &["root", "page", "limit"])).map(|v| ToolResult::json(&v)),
         "extract_text" => exec(b, "text.extract", pick(a, &["root", "page", "limit"])).map(|v| ToolResult::json(&v)),
         "apply_text" => exec_tool(b, "text.apply", a, &["changes", "flatten", "dryRun"]),
-        "lint_layout" => exec(b, "lint.layout", pick(a, &["root", "page", "checks", "grid", "limit"])).map(|v| ToolResult::json(&v)),
+        "lint_layout" => {
+            exec(b, "lint.layout", pick(a, &["root", "page", "checks", "grid", "limit", "depth", "scope"])).map(|v| ToolResult::json(&v))
+        }
         "get_board" => exec(b, "board.read", pick(a, &["page", "limit"])).map(|v| ToolResult::json(&v)),
         "get_selection_context" => exec(b, "selection.context", pick(a, &["limit", "siblings"])).map(|v| ToolResult::json(&v)),
         "diff_documents" => exec(b, "doc.diff", pick(a, &["a", "b", "version", "limit"])).map(|v| ToolResult::json(&v)),
         "check_accessibility" => exec(b, "a11y.audit", pick(a, &["root", "page", "limit"])).map(|v| ToolResult::json(&v)),
-        "run_script" => exec_tool(b, "script.run", a, &["code", "maxOperations", "dryRun"]),
+        "run_script" => exec_tool(b, "script.run", a, &["code", "maxOperations", "timeoutMs", "dryRun"]),
         "generate_diagram" => exec_tool(b, "board.fromMermaid", a, &["mermaid", "parent", "x", "y", "direction", "dryRun"]),
         "import_html" => exec_tool(b, "import.html", a, &["html", "path", "parent", "x", "y", "width", "dryRun"]),
         "summarize_document" => exec(b, "inspect.summary", pick(a, &["budgetTokens"])).map(|v| ToolResult::json(&v)),
@@ -2939,22 +2966,52 @@ fn contact_sheet(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResu
     let scale = n_arg(a, "scale")?.unwrap_or(0.25).clamp(0.02, 1.0);
     let columns = n_arg(a, "columns")?.unwrap_or(4.0).clamp(1.0, 16.0) as usize;
     let max_size = n_arg(a, "maxSize")?.unwrap_or(2400.0).clamp(64.0, 8192.0) as u32;
-    let (ids, total) = targets(b, a, crate::sheet::MAX_FRAMES)?;
-    if ids.is_empty() {
-        return Err("no layers to draw: `ids`, `where` or `list` named none".into());
+    // Each layer to draw, with its file when `items` names one.
+    let (picked, total): (Vec<(Option<Value>, u64)>, u64) = match a.get("items").filter(|i| !i.is_null()) {
+        None => {
+            let (ids, total) = targets(b, a, crate::sheet::MAX_FRAMES)?;
+            (ids.into_iter().map(|id| (None, id)).collect(), total)
+        }
+        Some(items) => {
+            if ["ids", "where", "list"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
+                return Err("pass `items`, or one of `ids`, `where` and `list`, not both".into());
+            }
+            let items = items.as_array().ok_or("`items` must be a list of {document, id}")?;
+            let picked = items
+                .iter()
+                .take(crate::sheet::MAX_FRAMES)
+                .map(|i| {
+                    let document =
+                        i.get("document").filter(|d| valid_document(d)).ok_or_else(|| format!("each item is {{document, id}}, not {i}"))?;
+                    Ok((Some(document_id(document)), id_arg(i.get("id").unwrap_or(&Value::Null))?))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            (picked, items.len() as u64)
+        }
+    };
+    if picked.is_empty() {
+        return Err("no layers to draw: `ids`, `where`, `list` or `items` named none".into());
     }
-    let cols = columns.min(ids.len());
+    let cols = columns.min(picked.len());
     // A frame larger than its share of the sheet is rendered smaller at once, not rendered whole.
     let cell = f64::from(max_size) / cols as f64;
     let (mut frames, mut legend, mut failed) = (Vec::new(), Vec::new(), Vec::new());
-    for id in &ids {
-        match render_frame(b, *id, scale, cell) {
+    for (document, id) in &picked {
+        let drawn = match document {
+            Some(d) => render_frame(&mut InDocument { inner: &mut *b, document: d.clone() }, *id, scale, cell),
+            None => render_frame(b, *id, scale, cell),
+        };
+        let mut row = match drawn {
             Ok((pix, entry)) => {
                 frames.push(pix);
-                legend.push(json!({"index": frames.len(), "id": id, "name": entry["name"], "width": entry["width"], "height": entry["height"]}));
+                json!({"index": frames.len(), "id": id, "name": entry["name"], "width": entry["width"], "height": entry["height"]})
             }
-            Err(e) => failed.push(json!({"id": id, "error": e})),
+            Err(e) => json!({"id": id, "error": e}),
+        };
+        if let Some(d) = document {
+            row["document"] = d.clone();
         }
+        if row.get("error").is_some() { failed.push(row) } else { legend.push(row) }
     }
     if frames.is_empty() {
         return Err(format!("no layer could be drawn: {}", Value::Array(failed)));
@@ -2962,8 +3019,8 @@ fn contact_sheet(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResu
     let bytes = figcraft_render::encode_png(&crate::sheet::compose(&frames, cols, max_size)?)?;
     let (w, h) = png_info(&bytes);
     let mut info = json!({"frames": legend, "columns": cols, "scale": scale, "width": w, "height": h});
-    if (ids.len() as u64) < total {
-        info["truncated"] = json!(format!("only the first {} of {total} layers are drawn", ids.len()));
+    if (picked.len() as u64) < total {
+        info["truncated"] = json!(format!("only the first {} of {total} layers are drawn", picked.len()));
     }
     if !failed.is_empty() {
         info["failed"] = Value::Array(failed);
@@ -3001,9 +3058,20 @@ fn diagnostics(b: &mut dyn Backend) -> Result<ToolResult, String> {
                 .and_then(Value::as_i64)
                 .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let note = match d.get("autoSave").and_then(Value::as_str) {
+                Some("untitled") if d.get("dirty") == Some(&Value::Bool(true)) => Some(
+                    "untitled: this file has no path, so auto-save never writes it and its changes exist only in memory; call save_file with a path in your folder",
+                ),
+                Some("untitled") => Some("untitled: auto-save skips it until it is saved with a path (save_file)"),
+                Some("outside") => Some(
+                    "its file is outside the folders you may write, so save_file is refused there (agent_folders lists them); the app window's own auto-save is not limited to your folders and may still write your edits to it",
+                ),
+                _ => None,
+            };
             json!({
-                "index": g("index"), "id": g("id"), "name": g("name"), "path": g("path"),
-                "dirty": g("dirty"), "changedOnDisk": g("changedOnDisk"), "lastSaved": saved, "active": g("active"),
+                "index": g("index"), "id": g("id"), "name": g("name"), "path": g("path"), "owner": g("owner"),
+                "untitled": d.get("hasFile") == Some(&Value::Bool(false)), "hasFile": g("hasFile"), "saved": g("saved"),
+                "dirty": g("dirty"), "changedOnDisk": g("changedOnDisk"), "lastSaved": saved, "autoSaveNote": note, "active": g("active"),
             })
         })
         .collect();
@@ -3024,7 +3092,8 @@ fn use_document(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResul
         None => return Err("`document` is required: an id, a path or a name, or null for the file in front".into()),
         Some(Value::Null) => None,
         Some(d) if valid_document(d) => {
-            let row = status_row(b, Some(d)).ok_or_else(|| format!("no open document matches {d} (the ids are in doc.list)"))?;
+            let row = status_row(b, Some(d))
+                .ok_or_else(|| format!("no open document matches {d} (the ids are in doc.list; a name works only when one open file has it)"))?;
             row.get("id").cloned()
         }
         Some(_) => return Err("`document` must be an id, a path or a name, or null".into()),
@@ -3046,8 +3115,13 @@ fn copy_between_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
         (None, None) => None,
         _ => return Err("pass `x` and `y` together".into()),
     };
+    let in_source = |e: String| format!("source document {from}: {e}");
+    let in_target = |e: String| format!("target document {to}: {e}");
+    // Both files must be there before anything is read, and the error says which one is not.
+    InDocument { inner: &mut *b, document: from.clone() }.call("doc.revision", json!({})).map_err(in_source)?;
+    InDocument { inner: &mut *b, document: to.clone() }.call("doc.revision", json!({})).map_err(in_target)?;
     let mut source = InDocument { inner: &mut *b, document: from.clone() };
-    let (ids, total) = targets(&mut source, a, MAX_NODES_READ)?;
+    let (ids, total) = targets(&mut source, a, MAX_NODES_READ).map_err(in_source)?;
     if ids.is_empty() {
         return Err("nothing to copy: `ids` or `where` named no layer".into());
     }
@@ -3056,18 +3130,23 @@ fn copy_between_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
     }
     // In place unless told where: the paste would otherwise centre them or follow `to`'s selection.
     let at = at.or_else(|| bounds_of(&mut source, &ids).map(|(x, y, _, _)| (x, y)));
-    let copied = exec(&mut source, "edit.copy", json!({"ids": ids}))?;
+    let copied = exec(&mut source, "edit.copy", json!({"ids": ids})).map_err(in_source)?;
     let mut dest = InDocument { inner: &mut *b, document: to.clone() };
     let parent = match a.get("parent").filter(|p| !p.is_null()) {
         Some(p) => p.clone(),
-        None => dest.call("document.inspect", json!({"depth": 0}))?.get("currentPage").cloned().ok_or("the document `to` reports no current page")?,
+        None => dest
+            .call("document.inspect", json!({"depth": 0}))
+            .map_err(in_target)?
+            .get("currentPage")
+            .cloned()
+            .ok_or("the document `to` reports no current page")?,
     };
     let mut paste = json!({"keepSelection": true, "parent": parent});
     if let Some((x, y)) = at {
         paste["x"] = json!(x);
         paste["y"] = json!(y);
     }
-    let pasted = exec(&mut dest, "edit.paste", paste)?;
+    let pasted = exec(&mut dest, "edit.paste", paste).map_err(in_target)?;
     let new_ids = pasted.get("ids").cloned().unwrap_or_else(|| json!([]));
     let count = copied.get("copied").and_then(Value::as_u64).unwrap_or(ids.len() as u64);
     Ok(ToolResult::json(&json!({"copied": count, "newIds": new_ids, "from": from, "to": to})))
@@ -3408,10 +3487,13 @@ fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult,
     };
     let id = a.get("window").and_then(Value::as_u64);
     if (id.is_some() || matches!(a.get("window"), Some(Value::Bool(true)))) && b.has_ui() {
-        let bytes = match id {
-            Some(id) => b.window_png(id)?,
-            None => b.screenshot_png()?,
+        let shot = match id {
+            Some(id) => b.window_png(id),
+            None => b.screenshot_png(),
         };
+        // The app refuses a `document` behind the tab in front: only the offscreen render reaches it.
+        let bytes =
+            shot.map_err(|e| if e.contains("tab in front") { format!("{e}; leave out `window` to render that file offscreen") } else { e })?;
         let bytes = tint(bytes)?;
         let (w, h) = png_info(&bytes);
         return Ok(ToolResult::image(&bytes, "image/png", &json!({"source": "window", "width": w, "height": h})));
@@ -3588,12 +3670,18 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>, document: Option<&Valu
 fn status_row(b: &mut dyn Backend, document: Option<&Value>) -> Option<Value> {
     let rows = exec(b, "doc.status", json!({})).ok()?;
     let rows = rows.as_array()?;
+    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+    let id_of = |r: &Value| r.get("id").and_then(Value::as_u64);
+    // The engine's order: an id (a number or its text), then a path, then the name of the only file that has it.
     let named = |r: &&Value| match document {
         None => r.get("active") == Some(&Value::Bool(true)),
-        Some(Value::String(s)) => {
-            r.get("path").and_then(Value::as_str) == Some(s.as_str()) || r.get("name").and_then(Value::as_str) == Some(s.as_str())
-        }
-        Some(d) => d.as_u64().is_some() && r.get("id").and_then(Value::as_u64) == d.as_u64(),
+        Some(d) => match document_id(d).as_u64() {
+            Some(n) if rows.iter().any(|r| id_of(r) == Some(n)) => id_of(r) == Some(n),
+            _ => d.as_str().is_some_and(|s| {
+                text(r, "path").as_deref() == Some(s)
+                    || (text(r, "name").as_deref() == Some(s) && rows.iter().filter(|o| text(o, "name").as_deref() == Some(s)).count() == 1)
+            }),
+        },
     };
     rows.iter().find(named).cloned()
 }

@@ -9,7 +9,9 @@
 //! otherwise freeze the app: commands past it fail). The other four do not depend on wall-clock time.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 
 use figcraft_doc::NodeId;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Position};
@@ -26,8 +28,10 @@ const MAX_OPERATIONS: u64 = 5_000_000;
 const MAX_CODE_BYTES: usize = 100_000;
 /// Commands one script may run.
 const MAX_COMMANDS: u32 = 10_000;
-/// Seconds a script may spend in its commands before they fail (one second in tests).
-const MAX_SECONDS: u64 = if cfg!(test) { 1 } else { 20 };
+/// Time a script may spend before its commands fail (one second in tests), and the most a caller
+/// may ask for with `timeoutMs`.
+const DEFAULT_TIMEOUT_MS: u64 = if cfg!(test) { 1_000 } else { 20_000 };
+const MAX_TIMEOUT_MS: u64 = 60_000;
 /// Log lines kept, and the longest one in characters.
 const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_CHARS: usize = 1_000;
@@ -40,14 +44,14 @@ const MAX_ARRAY: usize = 1_000;
 const MAX_MAP: usize = 1_000;
 /// Deepest nesting of arrays and maps passed between the script and the commands.
 const MAX_DEPTH: usize = 32;
-/// Log lines of a failed script that join its error.
+/// Last log lines of a failed script that join its error.
 const ERROR_LOG_LINES: usize = 10;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "script.run",
         "Run a script",
-        "{code, maxOperations? (default 200000, at most 5000000)}  runs a Rhai script as one undo step; any error undoes it all. Host functions: cmd(id, params_map) runs an engine command and returns its result (an error stops the script), cmd(id) the same without params, find(filters_map) the ids node.find finds, get(id) the layer as a map (get(id, [\"parent\", ...]) adds those fields: `parent` is `()` without it), log(text). Arrays hold at most 1000 elements, maps 1000 entries, nesting 32 levels. Last expression is the result. Maps are `#{x: 10, name: \"A\"}`. No files, no import, no eval, at most 10000 commands → {value, logs, created: [ids], changed, deleted, commands, operations}; `dryRun` reports what it would change and undoes it",
+        "{code, maxOperations? (default 200000, at most 5000000), timeoutMs? (default 20000, at most 60000)}  runs a Rhai script as one undo step; any error undoes it all. Host functions: cmd(id, params_map) runs an engine command and returns its result (an error stops the script), cmd(id) the same without params, find(filters_map) the ids node.find finds, get(id) the layer as a map (get(id, [\"parent\", ...]) adds those fields: `parent` is `()` without it; get(id, #{depth: 0}) is shallow, with `childCount` instead of `children`, for large frames), log(text). Arrays hold at most 1000 elements, maps 1000 entries, nesting 32 levels. Last expression is the result. Maps are `#{x: 10, name: \"A\"}`. No files, no import, no eval, at most 10000 commands → {value, logs, created: [ids], changed, deleted, commands, operations}; `dryRun` reports what it would change and undoes it",
         false,
         run
     )]
@@ -55,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if get(p, "ids").is_some() || get(p, "id").is_some() {
-        return Err(bad(CMD, "takes `code` and `maxOperations` only; look layers up with find(...) in the script"));
+        return Err(bad(CMD, "takes `code`, `maxOperations` and `timeoutMs` only; look layers up with find(...) in the script"));
     }
     let code =
         get(p, "code").and_then(Value::as_str).filter(|c| !c.trim().is_empty()).ok_or_else(|| bad(CMD, "`code` required (the script as text)"))?;
@@ -69,8 +73,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|n| (1..=MAX_OPERATIONS).contains(n))
             .ok_or_else(|| bad(CMD, format!("`maxOperations` must be an integer from 1 to {MAX_OPERATIONS}")))?,
     };
+    let timeout_ms = match get(p, "timeoutMs") {
+        None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_TIMEOUT_MS).contains(n))
+            .ok_or_else(|| bad(CMD, format!("`timeoutMs` must be an integer from 1 to {MAX_TIMEOUT_MS}")))?,
+    };
     let ui_before = s.ui_requests.len();
-    let r = s.grouped("Script", |s| execute(s, code, max_ops));
+    let r = s.grouped("Script", |s| execute(s, code, max_ops, Duration::from_millis(timeout_ms)));
     // Commands of a script open no dialogs.
     s.ui_requests.truncate(ui_before);
     r
@@ -84,12 +95,19 @@ struct Host {
     logs_dropped: usize,
     commands: u32,
     started: web_time::Instant,
+    timeout: Duration,
+    /// The last log lines, also those past `MAX_LOG_LINES`: they say how far a failed script got.
+    recent: VecDeque<String>,
 }
 
 type Shared = Rc<RefCell<Host>>;
 
 impl Host {
     fn log(&mut self, text: &str) {
+        if self.recent.len() >= ERROR_LOG_LINES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(text.chars().take(MAX_LOG_CHARS).collect());
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs_dropped += 1;
         } else {
@@ -105,9 +123,10 @@ impl Host {
         if self.commands >= MAX_COMMANDS {
             return Err(format!("a script may run at most {MAX_COMMANDS} commands"));
         }
-        if self.started.elapsed().as_secs() >= MAX_SECONDS {
+        if self.started.elapsed() >= self.timeout {
             return Err(format!(
-                "the script ran for {MAX_SECONDS} seconds ({} commands): its commands are slow on this file; run fewer commands per call: one command.each call, or a narrower find()",
+                "the script ran for {} seconds ({} commands run): its commands are slow on this file; run fewer commands per call (one command.each call, or a narrower find()) or raise `timeoutMs` (up to {MAX_TIMEOUT_MS})",
+                self.timeout.as_secs_f64(),
                 self.commands
             ));
         }
@@ -127,7 +146,7 @@ impl Host {
 }
 
 /// Run `code` on the document as one group (the caller's), and report what it did.
-fn execute(s: &mut Session, code: &str, max_ops: u64) -> Result<Value> {
+fn execute(s: &mut Session, code: &str, max_ops: u64, timeout: Duration) -> Result<Value> {
     let before = s.ds()?.doc.clone();
     let host = Rc::new(RefCell::new(Host {
         s: std::mem::replace(s, Session::empty()),
@@ -135,21 +154,23 @@ fn execute(s: &mut Session, code: &str, max_ops: u64) -> Result<Value> {
         logs_dropped: 0,
         commands: 0,
         started: web_time::Instant::now(),
+        timeout,
+        recent: VecDeque::new(),
     }));
     let outcome = guard::run(CMD, || Ok(eval(&host, code, max_ops)));
     // Back to its owner, also after a panic.
     if let Ok(mut h) = host.try_borrow_mut() {
         std::mem::swap(s, &mut h.s);
     }
-    let (logs, dropped, commands) = match host.try_borrow() {
-        Ok(h) => (h.logs.clone(), h.logs_dropped, h.commands),
-        Err(_) => (Vec::new(), 0, 0),
+    let (logs, dropped, commands, recent) = match host.try_borrow() {
+        Ok(h) => (h.logs.clone(), h.logs_dropped, h.commands, h.recent.clone()),
+        Err(_) => (Vec::new(), 0, 0, VecDeque::new()),
     };
     let (value, operations) = match outcome? {
         Ok(done) => done,
         Err(message) => {
-            let log_tail: Vec<&str> = logs.iter().take(ERROR_LOG_LINES).map(String::as_str).collect();
-            let tail = if log_tail.is_empty() { String::new() } else { format!("\nlogs before the error: {}", log_tail.join(" | ")) };
+            let log_tail: Vec<&str> = recent.iter().map(String::as_str).collect();
+            let tail = if log_tail.is_empty() { String::new() } else { format!("\nlast logs before the error: {}", log_tail.join(" | ")) };
             return Err(bad(CMD, format!("{message}{tail}\nnothing was changed")));
         }
     };
@@ -272,6 +293,14 @@ fn register(engine: &mut Engine, host: &Shared) {
     engine.register_fn("get", move |id: i64, fields: Array| -> std::result::Result<Dynamic, Box<EvalAltResult>> {
         let fields = to_json(&Dynamic::from_array(fields), 0).map_err(|e| runtime(format!("get: {e}")))?;
         with_host(&h, |h| h.command("node.get", &json!({"id": id, "fields": fields})).and_then(|v| from_json(&v, 0)))
+    });
+    let h = host.clone();
+    engine.register_fn("get", move |id: i64, options: Map| -> std::result::Result<Dynamic, Box<EvalAltResult>> {
+        let mut options = to_json(&Dynamic::from_map(options), 0).map_err(|e| runtime(format!("get: {e}")))?;
+        if let Some(o) = options.as_object_mut() {
+            o.insert("id".into(), json!(id));
+        }
+        with_host(&h, |h| h.command("node.get", &options).and_then(|v| from_json(&v, 0)))
     });
     // `log` of a number is Rhai's own logarithm, so the number types are overridden here.
     let h = host.clone();
@@ -610,6 +639,38 @@ mod tests {
         }
         let r = run(&mut s, &format!("let r = cmd(\"edit.duplicate\", #{{ids: [{f}]}}); r.idMap.len()")).unwrap();
         assert!(r["value"].as_i64().unwrap() > 250, "{r}");
+    }
+
+    #[test]
+    fn a_timeout_says_how_far_the_script_got() {
+        let mut s = Session::new();
+        let code = "for i in 0..300 { log(\"early\" + i); } let x = 0; for i in 0..300000 { x += 1; } log(\"last step\"); cmd(\"select.none\");";
+        let err = s.execute("script.run", &json!({"code": code, "timeoutMs": 1, "maxOperations": 5_000_000})).unwrap_err().to_string();
+        assert!(err.contains("commands run") && err.contains("last step") && err.contains("nothing was changed"), "{err}");
+        assert!(s.execute("script.run", &json!({"code": "1", "timeoutMs": 60_001})).is_err());
+    }
+
+    #[test]
+    fn get_with_depth_zero_reads_a_large_frame() {
+        let mut s = Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        for _ in 0..80 {
+            s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        }
+        assert!(run(&mut s, &format!("get({f}).name")).is_err());
+        let r = run(&mut s, &format!("get({f}, #{{depth: 0}}).childCount")).unwrap();
+        assert_eq!(r["value"], json!(80), "{r}");
+    }
+
+    #[test]
+    fn rhai_find_filters_by_parent() {
+        let mut s = Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        let c = s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        // The parent's page is no longer the open one.
+        s.execute("page.add", &json!({})).unwrap();
+        let r = run(&mut s, &format!("find(#{{parent: {f}}})")).unwrap();
+        assert_eq!(r["value"], json!([c]), "{r}");
     }
 
     #[test]

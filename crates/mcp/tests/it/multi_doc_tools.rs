@@ -324,3 +324,33 @@ fn the_new_tools_are_registered_documented_and_in_the_instructions() {
     assert!(docs.contains("FIGCRAFT_MCP_NO_AUTOSAVE=1"), "docs/mcp.md names the auto-save variable");
     assert!(docs.contains("auto-save was off: the MCP server turned it on"));
 }
+
+#[test]
+fn copy_errors_name_the_side_and_pictures_reach_files_behind_the_front_one() {
+    let mut c = Client::new();
+    let (a, b, _) = three(&mut c);
+    let (in_a, _) = card(&mut c, &a, false);
+    let (in_b, _) = card(&mut c, &b, false);
+    let front = active(&mut c);
+    for (args, side) in [
+        (json!({"from": 999_999, "to": b, "ids": [in_a]}), "source document 999999"),
+        (json!({"from": a, "to": 999_999, "ids": [in_a]}), "target document 999999"),
+    ] {
+        let e = c.err("copy_between_documents", args);
+        assert!(e.contains(side), "{e}");
+    }
+
+    let shot = c.call("screenshot", json!({"document": a}));
+    assert_eq!((shot["isError"].clone(), shot["content"][0]["type"].clone()), (json!(false), json!("image")), "{shot}");
+
+    // `items` wins over the target document.
+    c.ok("use_document", json!({"document": b}));
+    let sheet = c.call("contact_sheet", json!({"items": [{"document": a, "id": in_a}, {"document": b, "id": in_b}]}));
+    assert_eq!(sheet["isError"], false, "{sheet}");
+    let legend: Value = serde_json::from_str(sheet["content"][1]["text"].as_str().unwrap()).unwrap();
+    let from: Vec<&Value> = legend["frames"].as_array().unwrap().iter().map(|f| &f["document"]).collect();
+    assert_eq!(from, [&a, &b], "{legend}");
+    assert!(legend.get("failed").is_none(), "{legend}");
+    assert!(c.err("contact_sheet", json!({"items": [{"document": a, "id": in_a}], "ids": [in_a]})).contains("not both"));
+    assert_eq!(active(&mut c), front);
+}
