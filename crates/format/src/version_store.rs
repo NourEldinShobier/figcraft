@@ -36,9 +36,14 @@ pub(crate) struct StoredVersion {
 
 impl StoredVersion {
     /// Copy an already-compressed member verbatim from `source` without decompressing or
-    /// recompressing it. Returns `None` if the member is absent or cannot be raw-copied.
+    /// recompressing it. Returns `None` if the member is absent or cannot be raw-copied, as when
+    /// its declared compressed size runs into the central directory.
     pub(crate) fn from_raw_zip<R: Read + Seek>(source: &mut ZipArchive<R>, name: &str, images: BTreeMap<String, ImageData>) -> Option<Self> {
+        let data_end = source.central_directory_start();
         let entry = source.by_name_raw(name.as_bytes()).ok()?;
+        if entry.data_start()?.checked_add(entry.compressed_size())? > data_end {
+            return None;
+        }
         let mut cursor = Cursor::new(Vec::with_capacity(usize::try_from(entry.compressed_size()).unwrap_or(0).saturating_add(128)));
         {
             let mut writer = ZipWriter::new(&mut cursor);
@@ -69,6 +74,11 @@ impl StoredVersion {
         *self.compact_cached.get_or_init(|| self.decompress().ok().is_some_and(|raw| crate::compact::json_uses_compact(&raw)))
     }
 
+    /// Whether both hold the same member: checksum, sizes and compressed bytes.
+    pub(crate) fn same_bytes(&self, other: &Self) -> bool {
+        self.archive == other.archive
+    }
+
     /// Bytes this snapshot holds in RAM: its compressed single-entry archive.
     pub(crate) fn compressed_len(&self) -> u64 {
         self.archive.len() as u64
@@ -83,10 +93,11 @@ impl StoredVersion {
             return Err(FormatError::Corrupt("version snapshot is too large".to_string()));
         }
         let mut out = Vec::with_capacity(usize::try_from(declared.min(16 * 1024 * 1024)).unwrap_or(0));
-        let mut bounded = entry.take(MAX_MEMBER.saturating_add(1));
+        // The open counted the declared size against the file's total: hold the member to it.
+        let mut bounded = entry.take(declared.saturating_add(1));
         bounded.read_to_end(&mut out).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-        if out.len() as u64 > MAX_MEMBER {
-            return Err(FormatError::Corrupt("version snapshot is too large".to_string()));
+        if out.len() as u64 != declared {
+            return Err(FormatError::Corrupt("version snapshot isn't the size the file declares".to_string()));
         }
         Ok(out)
     }

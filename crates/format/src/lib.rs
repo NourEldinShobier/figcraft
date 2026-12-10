@@ -14,7 +14,8 @@
 //! library (see [`library`]). Readers that don't know about versions, branches or libraries
 //! ignore those entries. Plain
 //! JSON (the `document.json` alone) also opens. Reading is lenient: structural problems are
-//! repaired (see [`Document::repair`]) and reported, damaged versions and libraries are skipped.
+//! repaired (see [`Document::repair`]) and reported, damaged libraries are skipped. A version's
+//! snapshot is checked when it is used, so a damaged one stays in the history and in the file.
 //!
 //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -127,6 +128,20 @@ impl Version {
                 Ok(Arc::new(doc))
             }
         }
+    }
+
+    /// Check that a snapshot read from a file inflates to its declared size and checksum, which
+    /// opening the file doesn't. It is not parsed.
+    pub fn verify(&self) -> Result<(), FormatError> {
+        match &self.snapshot {
+            Snapshot::Doc(_) => Ok(()),
+            Snapshot::Stored(stored) => stored.decompress().map(drop),
+        }
+    }
+
+    /// Whether both are the same version, read from a file as the same compressed bytes.
+    pub fn same_stored(&self, other: &Version) -> bool {
+        self.id == other.id && matches!((&self.snapshot, &other.snapshot), (Snapshot::Stored(a), Snapshot::Stored(b)) if a.same_bytes(b))
     }
 
     /// The images the snapshot uses, by hash.
@@ -801,34 +816,43 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         // `budget` bounds what history keeps in RAM, and a loaded version stays compressed, so it
         // counts compressed bytes. Counting the inflated JSON (as before compressed storage)
         // skipped the newest snapshots of large files on open, and the next save then deleted
-        // them for good. Each member is still inflated once here, within MAX_MEMBER and the
-        // archive-wide `unpacked` limit, so a damaged version fails now.
+        // them for good. Nothing is inflated here: the headers are checked now and the contents
+        // when the version is used, so a damaged one is still listed and saved as it was.
         let packed = z.compressed_size(&member_name).unwrap_or(0);
         if packed > *budget {
             issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
             continue;
         }
-        let json = match unpacked.read(z, &member_name, MAX_MEMBER) {
-            Ok(j) => j,
-            Err(err) => {
-                issues.push(format!("version `{id}` was skipped: {err}"));
-                continue;
+        let declared = z.declared_size(&member_name).unwrap_or(0);
+        if declared <= MAX_MEMBER && unpacked.exceeds_remaining(z, &member_name) {
+            issues.push(format!("version `{id}` was skipped: {member_name}: {}", unpacked.exhausted_message()));
+            continue;
+        }
+        let version_images: BTreeMap<String, ImageData> = e.images.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
+        // Raw-copied from the source archive, so we neither inflate it nor re-deflate on save.
+        let stored = match raw.as_deref_mut().and_then(|r| version_store::StoredVersion::from_raw_zip(r, &member_name, version_images.clone())) {
+            Some(s) => {
+                if declared > MAX_MEMBER {
+                    issues.push(format!("version `{id}` is too large to open: it stays in the file"));
+                } else {
+                    // A failed read is charged at its declared size: this counts the member
+                    // against the archive-wide total without inflating it.
+                    let _ = unpacked.read(&mut DeclaredOnly(declared), &member_name, MAX_MEMBER);
+                }
+                s
+            }
+            // No raw access to the member: inflating it is the only way to keep it.
+            None => {
+                match unpacked.read(z, &member_name, MAX_MEMBER).and_then(|json| version_store::StoredVersion::from_json_bytes(&json, version_images))
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        issues.push(format!("version `{id}` was skipped: {err}"));
+                        continue;
+                    }
+                }
             }
         };
-        let version_images: BTreeMap<String, ImageData> = e.images.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
-        // Keep the verified version compressed in RAM (raw-copied from the source archive when
-        // available so we neither retain uncompressed JSON nor re-deflate on save).
-        let stored = match raw.as_deref_mut().and_then(|r| version_store::StoredVersion::from_raw_zip(r, &member_name, version_images.clone())) {
-            Some(s) => s,
-            None => match version_store::StoredVersion::from_json_bytes(&json, version_images) {
-                Ok(s) => s,
-                Err(err) => {
-                    issues.push(format!("version `{id}` was skipped: {err}"));
-                    continue;
-                }
-            },
-        };
-        drop(json);
         // What stays in RAM is the stored archive (its ZIP headers, or a re-deflate in the
         // fallback, can exceed the member's size checked above): admit it only within budget.
         let kept = stored.compressed_len();
@@ -847,6 +871,27 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         });
     }
     out
+}
+
+/// A member known only by its declared size, for charging [`Unpacked`].
+struct DeclaredOnly(u64);
+
+impl craft_figcraft_format::NativeArchive for DeclaredOnly {
+    fn contains(&self, _: &str) -> bool {
+        true
+    }
+    fn names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn declared_size(&mut self, _: &str) -> Option<u64> {
+        Some(self.0)
+    }
+    fn compressed_size(&mut self, _: &str) -> Option<u64> {
+        None
+    }
+    fn read_member(&mut self, _: &str, _: u64) -> Result<Option<Vec<u8>>, craft_zip::Error> {
+        Ok(None)
+    }
 }
 
 /// The branches of an archive (none when it has no index), parsed. Damaged entries are skipped and

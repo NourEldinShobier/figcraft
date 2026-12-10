@@ -305,6 +305,14 @@ pub struct RefreshFailure {
     pub retry_at: web_time::Instant,
 }
 
+/// Whether every stored version of a replacement can be read, branch versions included. Those the
+/// tab already holds byte for byte aren't inflated, so an unchanged history costs nothing.
+fn versions_intact(ds: &DocState, loaded: &figcraft_format::Loaded) -> bool {
+    let held: Vec<_> = ds.versions.iter().chain(ds.branches.iter().flat_map(|b| &b.versions)).collect();
+    let mut read = loaded.versions.iter().chain(loaded.branches.iter().flat_map(|b| &b.versions));
+    read.all(|v| held.iter().any(|h| h.same_stored(v)) || v.verify().is_ok())
+}
+
 /// External saves are a new saved baseline, never an edit or the end of a preview. Prepare all
 /// replacements before touching tabs, preserve local work, and bound automatic failure retries.
 pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
@@ -395,7 +403,7 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let loaded = match load_path(path, None).and_then(|(loaded, rest)| {
-            if !rest && loaded.issues.is_empty() && loaded.images_past_budget == 0 {
+            if !rest && loaded.issues.is_empty() && loaded.images_past_budget == 0 && versions_intact(ds, &loaded) {
                 Ok(loaded)
             } else {
                 // An incomplete or damaged replacement must never become the saved baseline.

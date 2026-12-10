@@ -213,3 +213,68 @@ fn saving_refuses_bad_version_ids() {
     assert_eq!(v.name.chars().count(), MAX_VERSION_NAME);
     assert_eq!(v.description.chars().count(), MAX_VERSION_DESCRIPTION);
 }
+
+/// A file with one version, `a`, deflated; `patch` edits its (local header, central entry, data).
+fn with_patched_version(patch: impl Fn(&mut [u8], usize, usize, std::ops::Range<usize>)) -> Vec<u8> {
+    let (doc, snap) = (doc_json("D"), doc_json("Snap"));
+    let index = br#"{"versions":[{"id":"a","name":"A"}]}"#;
+    let mut bytes = zip_of(&[("document.json", &doc), ("versions/index.json", index), ("versions/a.json", &snap)]);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
+    let central = z.central_directory_start() as usize;
+    let entry = z.by_name("versions/a.json").unwrap();
+    let (local, data, len) = (entry.header_start() as usize, entry.data_start().unwrap() as usize, entry.compressed_size() as usize);
+    drop(entry);
+    let central = central + bytes[central..].windows(15).position(|w| w == b"versions/a.json").unwrap() - 46;
+    patch(&mut bytes, local, central, data..data + len);
+    bytes
+}
+
+fn packed_member(bytes: &[u8], name: &str) -> Vec<u8> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut z.by_name_raw(name.as_bytes()).unwrap(), &mut out).unwrap();
+    out
+}
+
+/// Opens (from bytes and from disk), fails when used with `why`, and saves as it was.
+fn assert_kept_but_unusable(bytes: &[u8], why: &str) {
+    let dir = std::env::temp_dir().join(format!("figcraft-lazy-version-{}-{}", std::process::id(), image_hash(bytes)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.figcraft");
+    std::fs::write(&path, bytes).unwrap();
+    for l in [load_bytes_with_versions(bytes).unwrap(), load_file_with_versions(&path).unwrap()] {
+        assert_eq!(l.versions.len(), 1, "{:?}", l.issues);
+        let e = l.versions[0].document().unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        let saved = save_bytes_with_versions(&l.doc, None, &l.versions).unwrap();
+        assert_eq!(packed_member(&saved, "versions/a.json"), packed_member(bytes, "versions/a.json"));
+        let again = load_bytes_with_versions(&saved).unwrap();
+        assert_eq!(again.versions.len(), 1, "{:?}", again.issues);
+        assert!(again.versions[0].document().is_err());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_damaged_version_opens_fails_when_used_and_is_saved_as_it_was() {
+    // A wrong checksum: only inflating the member can tell.
+    let bytes = with_patched_version(|b, local, central, _| {
+        b[local + 14] ^= 0xff;
+        b[central + 16] ^= 0xff;
+    });
+    assert_kept_but_unusable(&bytes, "not a valid");
+    // Compressed bytes that don't inflate.
+    assert_kept_but_unusable(&with_patched_version(|b, _, _, data| b[data].fill(0xff)), "not a valid");
+}
+
+#[test]
+fn an_oversized_or_lying_size_version_is_refused_when_used() {
+    let actual = doc_json("Snap").len() as u32;
+    for (declared, why) in [(MAX_MEMBER as u32 + 1, "too large"), (actual - 1, "not a valid"), (actual + 1, "not a valid")] {
+        let bytes = with_patched_version(|b, local, central, _| {
+            b[local + 22..local + 26].copy_from_slice(&declared.to_le_bytes());
+            b[central + 24..central + 28].copy_from_slice(&declared.to_le_bytes());
+        });
+        assert_kept_but_unusable(&bytes, why);
+    }
+}

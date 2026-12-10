@@ -76,6 +76,22 @@ fn what_passes_the_total_is_left_out_with_a_note() {
 }
 
 #[test]
+fn versions_not_inflated_on_open_still_count_against_the_total() {
+    let doc = serde_json::to_vec(&to_json(&Document::new("Crafted")).unwrap()).unwrap();
+    let index = br#"{"versions": [{"id": "a"}, {"id": "b"}]}"#.to_vec();
+    let total = (2 * doc.len() + index.len()) as u64;
+    let bytes = zip_of(&[
+        ("document.json".to_string(), doc.clone()),
+        ("versions/index.json".to_string(), index),
+        ("versions/a.json".to_string(), doc.clone()),
+        ("versions/b.json".to_string(), doc),
+    ]);
+    let loaded = load_limited(&bytes, IMAGE_BUDGET, total).unwrap();
+    assert_eq!(loaded.versions.len(), 1, "{:?}", loaded.issues);
+    assert!(loaded.issues.iter().any(|i| i.contains("version `b` was skipped")), "{:?}", loaded.issues);
+}
+
+#[test]
 fn a_document_past_the_total_is_refused_with_the_reason() {
     let (bytes, [doc, ..]) = crafted();
     let Err(e) = load_limited(&bytes, IMAGE_BUDGET, doc - 1) else { panic!("loaded") };

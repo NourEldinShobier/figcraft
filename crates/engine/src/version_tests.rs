@@ -172,3 +172,76 @@ fn versions_persist_in_the_file() {
     assert_eq!(list(&mut t).iter().map(|v| v["auto"] == true).collect::<Vec<_>>(), vec![true]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_damaged_version_leaves_the_document_alone() {
+    use std::io::Write as _;
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    let v = s.execute("file.saveVersion", &json!({})).unwrap()["id"].as_str().unwrap().to_string();
+    rect(&mut s, 20.0);
+    let dir = std::env::temp_dir().join(format!("figcraft-damaged-version-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.figcraft").to_str().unwrap().to_string();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    // The same file with that version's snapshot replaced by junk.
+    let member = format!("versions/{v}.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut to = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for i in 0..from.len() {
+        let entry = from.by_index_raw(i).unwrap();
+        if entry.name().unwrap() == member {
+            to.start_file(member.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            to.write_all(b"junk").unwrap();
+        } else {
+            to.raw_copy_file(entry).unwrap();
+        }
+    }
+    to.finish().unwrap();
+
+    let mut t = Session::empty();
+    t.execute("file.open", &json!({"path": path})).unwrap();
+    let before = t.doc().unwrap().clone();
+    for cmd in ["version.restore", "version.preview"] {
+        let e = t.execute(cmd, &json!({"id": v})).unwrap_err().to_string();
+        assert!(e.contains("can't be read"), "{cmd}: {e}");
+    }
+    assert!(t.execute("visual.diff", &json!({"since": v})).is_err());
+    assert!(*t.doc().unwrap() == before);
+    assert_eq!(list(&mut t).len(), 1, "nothing was checkpointed");
+    assert!(!t.ds().unwrap().is_dirty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn refresh_refuses_a_replacement_with_a_snapshot_that_no_longer_inflates() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    let v = s.execute("file.saveVersion", &json!({})).unwrap()["id"].as_str().unwrap().to_string();
+    let dir = std::env::temp_dir().join(format!("figcraft-damaged-refresh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.figcraft").to_str().unwrap().to_string();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let mut t = Session::empty();
+    t.execute("file.open", &json!({"path": path})).unwrap();
+
+    // Replaced on disk by the same archive with that snapshot's compressed bytes damaged.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let (start, len) = {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let entry = zip.by_name_raw(format!("versions/{v}.json").as_bytes()).unwrap();
+        (entry.data_start().unwrap() as usize, entry.compressed_size() as usize)
+    };
+    bytes[start..start + len].fill(0xff);
+    let other = dir.join("other");
+    std::fs::write(&other, bytes).unwrap();
+    std::fs::rename(&other, &path).unwrap();
+
+    let refreshed = t.execute("file.refresh", &json!({})).unwrap();
+    assert_eq!(refreshed["refreshed"], json!([]));
+    assert!(refreshed["errors"][0].as_str().unwrap().contains("damaged"), "{refreshed}");
+    assert!(t.execute("version.preview", &json!({"id": v})).is_ok(), "the tab keeps its intact copy");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
