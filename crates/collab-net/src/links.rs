@@ -69,6 +69,13 @@ impl<R: Registry> LinkRegistrar for UrlScheme<R> {
         self.installed
     }
 
+    fn claimable(&self) -> bool {
+        match self.reg.get(&format!(r"{KEY}\shell\open\command"), "") {
+            None => true,
+            Some(c) => !command_exe(&c).is_some_and(|exe| Path::new(exe).is_file()),
+        }
+    }
+
     fn set(&mut self, on: bool) -> Result<(), String> {
         if on {
             for (key, name, value) in self.values() {
@@ -81,6 +88,15 @@ impl<R: Registry> LinkRegistrar for UrlScheme<R> {
             // Another copy's registration (or none): not ours to remove.
             Ok(())
         }
+    }
+}
+
+/// The program a registered command (`"C:\\app.exe" "%1"`) runs.
+fn command_exe(command: &str) -> Option<&str> {
+    let c = command.trim();
+    match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next(),
+        None => c.split_whitespace().next(),
     }
 }
 

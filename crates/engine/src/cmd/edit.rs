@@ -374,9 +374,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let before = s.ds().ok().map(|d| d.uid);
                 if let Some(f) = file {
-                    // A link may come from a web page: only a local .figcraft path is read, never a UNC share.
-                    let local = !f.starts_with("\\\\") && !f.starts_with("//") && f.to_ascii_lowercase().ends_with(".figcraft");
-                    if !local {
+                    if !super::file::local_figcraft(&f) {
                         return Err(bad("node.open", "`file` must be a local .figcraft path"));
                     }
                     let open = s.docs.iter().any(|d| d.path.as_deref().is_some_and(|t| super::file::same_open_file(t, &f)));

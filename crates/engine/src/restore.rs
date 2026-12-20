@@ -376,12 +376,34 @@ fn open(s: &mut Session, tab: &SavedTab) -> Opened {
     }
 }
 
+const SESSION_SHAPE: &str = "`session` must be a saved session: {windows: [{tabs: [{path, branch?} | {server, file}]}]}";
+
+impl Session {
+    /// The files `session.restore` with `p` would read from disk, each once, for a caller that
+    /// decodes them on workers first ([`Session::open_job`], [`Session::preload`]). Leaves the
+    /// session on offer as it is.
+    pub fn restore_paths(&self, p: &Value) -> Result<Vec<String>> {
+        let saved = match p.get("session") {
+            None | Some(Value::Null) => self.restore.last.clone().unwrap_or_else(|| self.prefs.session.clone()),
+            Some(v) if v.is_object() => SavedSession::read(v),
+            Some(_) => return Err(bad("session.restore", SESSION_SHAPE)),
+        };
+        let mut out: Vec<String> = Vec::new();
+        for path in saved.windows.iter().flat_map(|w| &w.tabs).filter_map(|t| t.path.as_ref()) {
+            if !out.contains(path) {
+                out.push(path.clone());
+            }
+        }
+        Ok(out)
+    }
+}
+
 fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "session.restore";
     let saved = match p.get("session") {
         None | Some(Value::Null) => s.restore.last.take().unwrap_or_else(|| s.prefs.session.clone()),
         Some(v) if v.is_object() => SavedSession::read(v),
-        Some(_) => return Err(bad(CMD, "`session` must be a saved session: {windows: [{tabs: [{path, branch?} | {server, file}]}]}")),
+        Some(_) => return Err(bad(CMD, SESSION_SHAPE)),
     };
     let was_open: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
     let (mut windows, mut missing, mut joining, mut opened) = (Vec::new(), Vec::new(), 0, 0);

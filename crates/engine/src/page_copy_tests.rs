@@ -58,6 +58,21 @@ fn a_copied_page_pastes_into_another_file_and_pasting_nothing_fails() {
 }
 
 #[test]
+fn a_pasted_page_keeps_its_background_variable_only_where_the_file_has_it() {
+    let mut a = Session::new();
+    a.execute("variable.createCollection", &json!({"name": "T"})).unwrap();
+    a.execute("variable.create", &json!({"collection": "T", "name": "bg", "type": "color", "value": "#112233"})).unwrap();
+    a.execute("page.setBackground", &json!({"color": {"$var": "bg"}})).unwrap();
+    a.execute("page.copy", &json!({})).unwrap();
+    let np = id(a.execute("page.paste", &json!({})).unwrap());
+    assert!(a.doc().unwrap().get(np).unwrap().bound.contains_key("background"), "same file: still bound");
+    let mut b = Session::new();
+    b.clipboard = a.clipboard.clone();
+    let np = id(b.execute("page.paste", &json!({})).unwrap());
+    assert!(!b.doc().unwrap().get(np).unwrap().bound.contains_key("background"), "no such variable here: unbound");
+}
+
+#[test]
 fn a_copied_page_of_components_pastes_new_mains_and_keeps_their_flows() {
     let mut s = Session::new();
     let (page, f) = page_with_flow(&mut s);

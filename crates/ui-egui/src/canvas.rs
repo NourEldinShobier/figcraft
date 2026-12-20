@@ -24,6 +24,7 @@ mod outline;
 pub(crate) mod overlays;
 mod render;
 mod rulers;
+mod search_hits;
 
 #[cfg(test)]
 use builder::clean_poly;
@@ -495,6 +496,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             ds.view.cy += (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z;
         }
     }
+    // A label rename the press took the keyboard from commits first, not into a move it begins.
+    crate::frame_labels::commit_released_rename(app, &ctx);
     let own_cursor = input(app, ui, &resp);
     // A browser names no dragged file until the drop, so documents there still say "import", or
     // in Dev Mode show the Dev Mode note, though they open when dropped.

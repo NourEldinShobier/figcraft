@@ -222,7 +222,7 @@ fn closing_a_loading_file_drops_its_result() {
     t.open(1, &paths[1], None);
     t.until("the first worker started", |t| t.held.started.load(Ordering::SeqCst) >= 1 && t.app.control_queue.is_empty());
     let seq = t.app.opening.seqs()[0];
-    crate::opening::cancel(&mut t.app, seq);
+    crate::opening::cancel(&mut t.app, &t.ctx, seq);
     let cancelled = t.answers();
     assert_eq!(cancelled.len(), 1, "the waiter is told at once");
     assert_eq!((cancelled[0].0, cancelled[0].1.is_err()), (0, true));
@@ -314,7 +314,7 @@ fn a_closed_loading_file_leaves_nothing_behind_and_still_counts_against_the_cap(
     }
     t.until("the workers started", |t| t.held.started.load(Ordering::SeqCst) == crate::opening::MAX_LOADS);
     for seq in t.app.opening.seqs() {
-        crate::opening::cancel(&mut t.app, seq);
+        crate::opening::cancel(&mut t.app, &t.ctx, seq);
     }
     for (i, p) in paths[3..].iter().enumerate() {
         t.open(10 + i as u64, p, None);
@@ -339,7 +339,7 @@ fn the_result_of_the_only_open_that_was_closed_is_dropped() {
     t.open(0, &paths[0], None);
     t.until("the worker started", |t| t.held.started.load(Ordering::SeqCst) == 1 && t.app.control_queue.is_empty());
     let seq = t.app.opening.seqs()[0];
-    crate::opening::cancel(&mut t.app, seq);
+    crate::opening::cancel(&mut t.app, &t.ctx, seq);
     t.held.release_all();
     workers_end(&mut t);
     t.frame();
@@ -424,4 +424,77 @@ fn an_open_is_answered_while_no_frame_draws() {
     }
     assert_eq!(t.app.session.docs.len(), 2);
     assert_eq!(t.answers().len(), 1);
+}
+
+#[test]
+fn ui_open_is_answered_when_its_file_is_open_not_before() {
+    let mut t = rig("ui-open");
+    let base = t.app.session.docs.len();
+    let paths = t.files(&["A.figcraft"]);
+    t.held.hold(&paths);
+    t.ask(0, "ui.open", json!({"path": paths[0]}));
+    t.until("the worker started", |t| t.held.started.load(Ordering::SeqCst) == 1 && t.app.control_queue.is_empty());
+    assert_eq!(t.app.session.docs.len(), base, "the window did not read it");
+    assert!(t.answers().is_empty());
+    t.held.release_all();
+    t.until("answered", |t| t.app.opening.is_empty() && t.app.session.docs.len() > base);
+    assert_eq!(t.answers(), vec![(0, Ok(json!({"opened": true})))]);
+    assert!(!t.app.ui.home);
+}
+
+#[test]
+fn a_file_given_as_data_loads_on_a_worker_and_is_answered_after() {
+    let mut t = rig("data");
+    let base = t.app.session.docs.len();
+    t.held.hold(&["x.svg".to_owned()]);
+    let svg = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCI+PHJlY3Qgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIi8+PC9zdmc+";
+    t.ask(0, "engine.execute", json!({"command": "file.open", "params": {"name": "x.svg", "data": svg}}));
+    t.until("the worker started", |t| t.held.started.load(Ordering::SeqCst) == 1 && t.app.control_queue.is_empty());
+    assert_eq!(t.app.session.docs.len(), base);
+    assert!(t.answers().is_empty());
+    t.held.release_all();
+    t.until("answered", |t| t.app.opening.is_empty() && t.app.session.docs.len() > base);
+    let answers = t.answers();
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].1.is_ok(), "{answers:?}");
+}
+
+#[test]
+fn a_session_restore_reads_its_files_on_workers_then_brings_them_back() {
+    let mut t = rig("restore");
+    let base = t.app.session.docs.len();
+    let paths = t.files(&["A.figcraft", "B.figcraft"]);
+    t.held.hold(&paths);
+    let tabs: Vec<Value> = paths.iter().map(|p| json!({"path": p})).collect();
+    t.ask(0, "engine.execute", json!({"command": "session.restore", "params": {"session": {"windows": [{"tabs": tabs}]}}}));
+    t.until("both workers started", |t| t.held.started.load(Ordering::SeqCst) == 2 && t.app.control_queue.is_empty());
+    assert_eq!(t.app.session.docs.len(), base, "nothing was read on the window's thread");
+    t.held.release(&paths[..1]);
+    t.until("one is decoded", |t| t.app.opening.seqs().len() == 1);
+    assert!(t.answers().is_empty(), "the restore waits for the other file");
+    t.held.release_all();
+    t.until("answered", |t| t.app.opening.is_empty() && t.app.session.docs.len() == base + 2);
+    let answers = t.answers();
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].1.is_ok(), "{answers:?}");
+    assert_eq!(t.open_paths().into_iter().flatten().collect::<Vec<_>>(), paths, "in the saved order");
+}
+
+#[test]
+fn cancelling_one_file_of_a_restore_leaves_the_session_as_it_was() {
+    let mut t = rig("restore-cancel");
+    let base = t.app.session.docs.len();
+    let paths = t.files(&["A.figcraft", "B.figcraft"]);
+    t.held.hold(&paths);
+    let tabs: Vec<Value> = paths.iter().map(|p| json!({"path": p})).collect();
+    t.ask(0, "engine.execute", json!({"command": "session.restore", "params": {"session": {"windows": [{"tabs": tabs}]}}}));
+    t.until("both workers started", |t| t.held.started.load(Ordering::SeqCst) == 2 && t.app.control_queue.is_empty());
+    let seqs = t.app.opening.seqs();
+    crate::opening::cancel(&mut t.app, &t.ctx, seqs[0]);
+    t.held.release_all();
+    t.until("the rest ended", |t| t.app.opening.is_empty());
+    let answers = t.answers();
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].1.is_err(), "{answers:?}");
+    assert_eq!(t.app.session.docs.len(), base);
 }

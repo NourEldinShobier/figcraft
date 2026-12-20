@@ -107,6 +107,11 @@
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\figcraft.exe\SupportedTypes" Name=".sketch" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\figcraft.exe\SupportedTypes" Name=".fig" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\figcraft.exe\SupportedTypes" Name=".jam" Value="" Type="string" />
+        <!-- figcraft:// links (layer and invite links): the app also registers itself per user at start. -->
+        <RegistryValue Root="HKMU" Key="Software\Classes\figcraft" Value="URL:FigCraft invite link" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\figcraft" Name="URL Protocol" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\figcraft\DefaultIcon" Value="&quot;[#FigcraftExe]&quot;,0" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\figcraft\shell\open\command" Value="&quot;[#FigcraftExe]&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\figcraft.exe" Value="[#FigcraftExe]" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\FigCraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
       </Component>

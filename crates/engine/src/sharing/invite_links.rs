@@ -22,6 +22,10 @@ pub trait LinkRegistrar: Send {
     fn registered(&self) -> bool;
     /// This is an installed build (the preference defaults to on), not a development build.
     fn installed(&self) -> bool;
+    /// No other copy holds the registration: it is absent, or names an exe that is gone.
+    fn claimable(&self) -> bool {
+        true
+    }
     /// Register this copy (`on`), or remove its registration (`off`: another copy's stays).
     fn set(&mut self, on: bool) -> std::result::Result<(), String>;
 }
@@ -41,7 +45,8 @@ impl Session {
         let Some(r) = self.live.links.as_mut() else { return };
         let want = match pref {
             Some(on) => on,
-            None if r.installed() => true,
+            // Not set: an installed build takes over only a missing or stale registration.
+            None if r.installed() => r.registered() || r.claimable(),
             // A development build leaves whatever is registered alone.
             None => return,
         };

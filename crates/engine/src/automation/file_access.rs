@@ -605,6 +605,12 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     metadata(path).is_ok()
 }
 
+/// `path` with every link and `..` resolved (the file must exist and may be read).
+pub fn canonical(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let path = path.as_ref();
+    std::fs::canonicalize(allow(path, Access::Read)?).map_err(io(path))
+}
+
 /// The paths of the entries of folder `path`.
 pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let path = path.as_ref();

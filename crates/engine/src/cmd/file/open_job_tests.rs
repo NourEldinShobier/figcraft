@@ -49,13 +49,41 @@ fn a_file_that_cannot_be_decoded_fails_as_a_plain_open_does() {
 }
 
 #[test]
-fn nothing_is_decoded_for_a_file_that_is_open_or_given_as_data() {
+fn nothing_is_decoded_for_a_file_that_is_open() {
     let dir = dir("none");
     let path = saved(&dir, "B.figcraft");
     let mut s = Session::empty();
     s.execute("file.open", &json!({"path": path})).unwrap();
     assert!(s.open_job(&json!({"path": path})).unwrap().is_none(), "the tab exists: file.open only switches to it");
-    assert!(s.open_job(&json!({"name": "x.svg", "data": "PHN2Zz48L3N2Zz4="})).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SVG: &str =
+    "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCI+PHJlY3Qgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIi8+PC9zdmc+";
+
+#[test]
+fn a_file_given_as_data_decodes_on_a_worker_and_opens_from_it() {
+    let params = json!({"name": "x.svg", "data": SVG});
+    let mut s = Session::empty();
+    let job = s.open_job(&params).unwrap().expect("data has something to decode");
+    assert!(job.is_data());
+    s.preload(std::thread::spawn(move || job.run()).join().unwrap());
+    let out = s.execute("file.open", &params).unwrap();
+    assert_eq!(s.docs.len(), 1);
+    assert!(out.get("summary").is_some());
+    assert!(s.take_preloaded("x.svg", true).is_none(), "the decoded file is used once");
+    assert!(s.prefs.recent_files.is_empty(), "data has no file to remember");
+}
+
+#[test]
+fn a_preloaded_path_is_not_taken_by_data_of_the_same_name() {
+    let dir = dir("same");
+    let path = saved(&dir, "x.figcraft");
+    let mut s = Session::empty();
+    s.preload(s.open_job(&json!({"path": path})).unwrap().unwrap().run());
+    s.preload(s.open_job(&json!({"name": path, "data": SVG})).unwrap().unwrap().run());
+    assert!(s.take_preloaded(&path, false).is_some());
+    assert!(s.take_preloaded(&path, true).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

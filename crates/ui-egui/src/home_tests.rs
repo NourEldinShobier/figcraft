@@ -564,6 +564,7 @@ fn dropping_a_file_without_one_on_disk_opens_it_as_a_new_unsaved_document() {
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    u.settle_opens();
     assert!(u.app.ui.pending_opens.is_empty());
     assert_eq!(u.app.ui.last_error, None);
     assert_eq!(u.app.session.docs.len(), 1, "the dropped contents open");
@@ -610,6 +611,7 @@ fn a_dropped_file_whose_contents_arrive_later_opens_once_they_do() {
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    u.settle_opens();
     assert!(u.app.ui.pending_opens.is_empty());
     assert_eq!(u.app.ui.last_error, None);
     assert_eq!(u.app.session.docs.len(), 1, "the contents open");
@@ -741,6 +743,7 @@ fn a_document_dropped_on_canvas_without_a_file_on_disk_opens_as_a_new_file() {
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    u.settle_opens();
     assert!(u.app.ui.pending_opens.is_empty());
     assert_eq!(u.app.ui.last_error, None);
     assert_eq!(u.app.session.docs.len(), 2, "a tab of its own");

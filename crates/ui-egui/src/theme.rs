@@ -247,6 +247,14 @@ pub fn apply_with(ctx: &Context, t: Tokens, reduce_motion: bool) {
 pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.5;
 pub(crate) const SCROLL_HANDLE_HOVER_OPACITY: f32 = 0.7;
 
+/// Corner radius of windows, dialogs and the floating bars over the canvas: a subtle rounding,
+/// not a capsule.
+pub(crate) const PANEL_RADIUS: u8 = 8;
+/// Corner radius of menus, popups and flyouts.
+pub(crate) const MENU_RADIUS: u8 = 6;
+/// Corner radius of buttons, fields and the rows inside menus.
+pub(crate) const CONTROL_RADIUS: u8 = 5;
+
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
@@ -256,15 +264,15 @@ fn visuals(t: Tokens) -> Visuals {
     v.faint_bg_color = t.hover;
     v.override_text_color = Some(t.text);
     v.window_stroke = Stroke::new(1.0, t.border);
-    v.window_corner_radius = egui::CornerRadius::same(13);
-    v.menu_corner_radius = egui::CornerRadius::same(13);
+    v.window_corner_radius = egui::CornerRadius::same(PANEL_RADIUS);
+    v.menu_corner_radius = egui::CornerRadius::same(MENU_RADIUS);
     v.selection.bg_fill = t.accent.gamma_multiply(0.3);
     // Also the colour of selected text on that highlight (and a focused text box's outline): the
     // theme's readable green, not the darker one that sinks into the dark theme's highlight.
     v.selection.stroke = Stroke::new(1.0, t.accent_text);
     v.hyperlink_color = t.accent_text;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
-        w.corner_radius = egui::CornerRadius::same(5);
+        w.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS);
         w.fg_stroke = Stroke::new(1.0, t.text);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
@@ -345,9 +353,27 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     }
     brand.extend(fonts.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("brand".into()), brand);
-    // CJK and other scripts from craft-fonts as fallbacks (Noto Sans CJK only with FIGCRAFT_EMBED_CJK).
-    const BUILT_IN: [&str; 7] =
-        ["Inter", "BIZ UDPGothic", "Noto Sans CJK SC", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Georgian", "Noto Sans Thai"];
+    // CJK and other scripts from craft-fonts as fallbacks after Figtree and Inter, which lack them
+    // (Noto Sans CJK only with FIGCRAFT_EMBED_CJK; web builds keep the other scripts by request).
+    const BUILT_IN: [&str; 17] = [
+        "Inter",
+        "BIZ UDPGothic",
+        "Noto Sans CJK SC",
+        "Noto Sans Arabic",
+        "Noto Sans Hebrew",
+        "Noto Sans Georgian",
+        "Noto Sans Thai",
+        "Noto Sans Lao",
+        "Noto Sans Devanagari",
+        "Noto Sans Bengali",
+        "Noto Sans Gurmukhi",
+        "Noto Sans Gujarati",
+        "Noto Sans Oriya",
+        "Noto Sans Tamil",
+        "Noto Sans Telugu",
+        "Noto Sans Kannada",
+        "Noto Sans Malayalam",
+    ];
     let lang = crate::i18n::current().map_or("en", |l| l.code);
     // A Chinese UI draws Han in a Chinese face: the built-in Japanese one goes after the system faces.
     let late = |family: &str| family == "BIZ UDPGothic" && crate::cjk::language(lang) == crate::cjk::HAN;
@@ -605,6 +631,57 @@ mod tests {
         ctx.fonts_mut(|f| {
             for font in [regular(11.0), semibold(11.0)] {
                 assert!(f.has_glyphs(&font, thai), "UI font draws {thai:?}");
+            }
+        });
+    }
+
+    /// Lao and the Indic scripts other than Devanagari draw in craft-fonts' Noto faces, not system
+    /// ones, like Thai and Hindi: each embedded face is a built-in UI fallback.
+    #[test]
+    fn ui_font_draws_lao_and_indic_scripts_with_their_built_in_noto_faces() {
+        let samples = [
+            ("Noto Sans Lao", "ພາສາລາວ"),
+            ("Noto Sans Bengali", "বাংলা"),
+            ("Noto Sans Gurmukhi", "ਪੰਜਾਬੀ"),
+            ("Noto Sans Gujarati", "ગુજરાતી"),
+            ("Noto Sans Oriya", "ଓଡ଼ିଆ"),
+            ("Noto Sans Tamil", "தமிழ்"),
+            ("Noto Sans Telugu", "తెలుగు"),
+            ("Noto Sans Kannada", "ಕನ್ನಡ"),
+            ("Noto Sans Malayalam", "മലയാളം"),
+        ];
+        let ctx = Context::default();
+        install_fonts(&ctx, false, 0);
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for (family, text) in samples.iter().filter(|(family, _)| figcraft_text::CRAFT_FONTS.iter().any(|c| c.family == *family)) {
+                for font in [regular(11.0), semibold(11.0)] {
+                    assert!(f.has_glyphs(&font, text), "UI font draws {text:?} with {family}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn ui_font_draws_hindi_with_the_built_in_devanagari_face() {
+        // The web offers Hindi only when the build embeds Noto Sans Devanagari
+        // (FIGCRAFT_EMBED_SCRIPTS=Deva, see cjk::shows); without system fonts that face draws the UI.
+        if !figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Devanagari") {
+            eprintln!("built without craft-fonts' Noto Sans Devanagari; skipping");
+            return;
+        }
+        let ctx = Context::default();
+        install_fonts(&ctx, false, 0);
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        // "हिन्दी" (Hindi: a conjunct and vowel signs) and "स्थिति" (position: a reordered i-sign).
+        let hindi = "\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940} \u{0938}\u{094D}\u{0925}\u{093F}\u{0924}\u{093F}";
+        ctx.fonts_mut(|f| {
+            for font in [regular(11.0), semibold(11.0)] {
+                assert!(f.has_glyphs(&font, hindi), "UI font draws {hindi:?}");
             }
         });
     }

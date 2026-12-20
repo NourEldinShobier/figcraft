@@ -657,7 +657,7 @@ The SVG icon preset (`iconPreset: true` on `export` and `export_many`, with `cur
 | `get_nodes {ids \| where \| list, depth?, fields?, limit?, documents?}` | A cheap outline of many layers in one call, one `node.get` each: `{count, total, nodes: [{id, ...fields, childCount, children?}], truncated?}`. Exactly one of `ids`, `where` (the `node.find` filters) and `list` (a saved list) names the layers. `fields` (default `name`, `type`, `x`, `y`, `width`, `height`) are those of `get_node`; `depth` (default 1, up to 6) takes the children down that many levels with the same fields. At most `limit` layers (default and maximum 200) and what fits one message; `truncated` says how many were left out. A layer that cannot be read is `{id, error}`. |
 | `contact_sheet {ids \| where \| list \| items, scale?, columns?, maxSize?}` | One PNG with many frames in a grid on a dark background, each rendered on its own at `scale` (default 0.25, 0.02-1) and numbered 1, 2, 3 ... in a box at its corner, `columns` per row (default 4); the longer side of the sheet is about `maxSize` pixels (default 2400, up to 8192): a larger grid is averaged down. Result: the image plus the legend `{frames: [{index, id, name, width, height}], columns, scale, width, height, truncated?, failed?}`. At most 64 frames (`truncated` says how many were left out); a layer that cannot be drawn is listed in `failed`. Read-only: nothing is selected and the view does not move. `items: [{document, id}]` draws layers from several open files; each legend row then has its `document`. |
 | `use_document {document}` | Sets the target document: the file later calls without `document` act on (`open_file` with an attached app sets it too). `document` is an id from `doc.list`, a path or a name; `null` clears it, so calls act on the file in front. Returns `{target, documents}`. See Target document, many documents, copying and versions. |
-| `copy_between_documents {from, to, ids \| where, parent?, x?, y?}` | `edit.copy` in the file `from`, `edit.paste` in the file `to`; neither tab nor selection changes. `ids` or `where` (run in `from`; more than 200 layers is an error) name the layers; `parent` is a layer of `to`; `x` and `y` (together) are the page coordinates of the pasted top-left. Returns `{copied, newIds, from, to}`; the originals stay. |
+| `copy_between_documents {from, to, ids \| where \| page, parent?, x?, y?, name?}` | `edit.copy` in the file `from`, `edit.paste` in the file `to`; neither tab nor selection changes. `ids` or `where` (run in `from`; more than 200 layers is an error) name the layers; `parent` is a layer of `to`; `x` and `y` (together) are the page coordinates of the pasted top-left. Returns `{copied, newIds, from, to}`; the originals stay. `page` (a page id of `from`, from `page.list`; not with the others) copies a whole page with `page.copy` / `page.paste`: layers, colour (and its variable when `to` has it), guides, flows, prototype settings and timeline; it becomes a new page after the one `to` shows, named `name` if given, and `to` shows it. Returns `{page, from, to}`. |
 | `checkpoint {name?, description?}` | A named version of the document as it is now (engine `file.saveVersion`) to come back to with `restore_version`; does not write the file. Returns `{id, name, time}`. Takes `document`. |
 | `list_versions {limit?}` | The newest `limit` (default 30, up to 100) versions, oldest first: `{total, versions: [{id, index, name, description, time, auto?, previewing?}]}` (`version.list`). Takes `document`. |
 | `restore_version {id, confirm}` | `version.restore`: replaces the design with the version as one undo step. Refused unless `confirm: true`. The engine first keeps the state being replaced as an Autosave version, unless a version of it was just saved or restored. Takes `document`. |
@@ -2166,7 +2166,7 @@ should not depend on which tab is in front.
   fails in every file); for `set_properties` a file where `where` matches nothing reports
   `matched: 0`. With `where` this changes "every screen that has this element" in one call; use
   `dryRun` first.
-- **Copying between files.** `copy_between_documents {from, to, ids | where, parent?, x?, y?}`
+- **Copying between files.** `copy_between_documents {from, to, ids | where | page, parent?, x?, y?}`
   runs `edit.copy` in `from` and `edit.paste` (with `keepSelection`) in `to`, so neither tab
   changes and neither selection moves. `parent` is a layer of `to`; `x` and `y` (together) are the
   page coordinates of the pasted top-left. It returns `{copied, newIds, from, to}`. The copy
@@ -2693,7 +2693,19 @@ supported (rule skipped; ...)".
   the box itself (`Background`, `BorderBrush`, `BorderThickness`, `CornerRadius`, `Opacity`) with `Orientation`, `Spacing`, `Padding` (less
   the stroke weight unless the layout includes strokes; where a side would go negative the border sits behind the layout in a `Grid`),
   `PrimaryAxisAlignment`, `CounterAxisAlignment` and `Justify`; space around and evenly are written as space between, baseline alignment
-  and a wrapping layout are `// not mapped: …` notes (a wrapping layout is one line). Children are sized per axis: fixed writes `Width` /
+  is a `// not mapped: …` note. A wrapping layout is a Toolkit `FlexPanel` (Uno Toolkit 10 or later; `using Uno.Toolkit.UI;`) with
+  `Direction`, `Wrap(FlexWrap.Wrap)`, the gap as `ColumnGap` in a row (`RowGap` in a column) and the cross gap between lines as the other
+  one (left out where space between makes the gaps), `Padding`, `JustifyContent` (`FlexJustify`), `AlignItems` and `AlignContent`
+  (`FlexAlign`: the cross alignment, or space between when the lines are spread; left out at the default `FlexStart`); the panel has only a
+  `Background`, so a frame with a stroke or rounded corners puts a `Border` with its box behind the panel in a `Grid`. A filling child is
+  `.FlexPanel(grow: 1, alignSelf: FlexAlign.Stretch)`. The children
+  that ignore the layout take no place in its lines and keep their paint order: each goes with the child in the lines that paints just
+  under it (below them all, the lowest), which becomes a `Grid` in its place in the line (taking its attached calls) holding that child
+  and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child; a `LayoutUpdated` handler on the `Grid` keeps it where its
+  constraints put it in the frame as sized now (right, bottom and centre move it, left-and-right, top-and-bottom and scale also size it;
+  a text keeps its half-leading), less where the `Grid` sits in the panel, when the lines reflow. With no child in
+  the lines they go in a `Canvas` over the panel, both in a `Grid`, each with a handler of its own that keeps it to its constraints against that canvas (in slot content too). Slot content passed in is placed the same way; a wrapping slot always
+  has the `Canvas` over its panel, and content placed on a canvas (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
   / `MaxHeight` go on the child; a child that ignores the layout is `.AutoLayout(isIndependentLayout: true)` at its offset as a `Margin`
   (a hugging parent with one is written at its current size), and "first on top" is a descending `.Canvas(zIndex: n)`. A grid is a `Grid`

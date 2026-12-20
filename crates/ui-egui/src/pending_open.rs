@@ -53,6 +53,23 @@ pub(crate) fn queue_open(app: &mut FigApp, command: &'static str, params: Value)
     app.ui.pending_opens.push(PendingOpen { label, params, command, target: None, read: None });
 }
 
+/// Opens the file at `path` as a document of its own, behind the progress card (a file named on the
+/// command line, one macOS hands over): it is read on a worker and shows when it is ready.
+pub fn open_in_background(app: &mut FigApp, path: &str) {
+    queue_open(app, "file.open", json!({"path": path}));
+}
+
+/// Opens a file the last run left open as a tab, in the background; only `front` takes the front.
+pub fn reopen_in_background(app: &mut FigApp, path: &str, front: bool) {
+    queue_open(app, "file.open", json!({"path": path, "activate": front}));
+}
+
+/// Restores the saved session (its windows and tabs) once its files are read on workers.
+pub fn restore_in_background(app: &mut FigApp) {
+    let label = tr("Restore last session").to_string();
+    app.ui.pending_opens.push(PendingOpen { label, params: json!({}), command: "session.restore", target: None, read: None });
+}
+
 fn run_pending(app: &mut FigApp, ctx: &egui::Context, pending: PendingOpen) -> Option<Value> {
     let target = match pending.target {
         Some(target) => target,

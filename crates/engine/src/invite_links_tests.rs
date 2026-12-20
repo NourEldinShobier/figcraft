@@ -17,6 +17,7 @@ struct State {
 
 struct Fake {
     installed: bool,
+    claimable: bool,
     state: Arc<Mutex<State>>,
 }
 
@@ -26,6 +27,9 @@ impl LinkRegistrar for Fake {
     }
     fn installed(&self) -> bool {
         self.installed
+    }
+    fn claimable(&self) -> bool {
+        self.claimable
     }
     fn set(&mut self, on: bool) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
@@ -41,7 +45,7 @@ impl LinkRegistrar for Fake {
 fn session(installed: bool, registered: bool) -> (Session, Arc<Mutex<State>>) {
     let state = Arc::new(Mutex::new(State { registered, ..State::default() }));
     let mut s = Session::new();
-    s.live.links = Some(Box::new(Fake { installed, state: state.clone() }));
+    s.live.links = Some(Box::new(Fake { installed, claimable: true, state: state.clone() }));
     (s, state)
 }
 
@@ -120,4 +124,13 @@ fn junk_parameters_never_panic() {
     for p in [json!(null), json!([]), json!({"on": "yes"}), json!({"on": 3}), json!({"on": null})] {
         let _ = s.execute("collab.registerLinks", &p);
     }
+}
+
+#[test]
+fn an_installed_build_leaves_a_live_registration_of_another_copy_alone() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut s = Session::new();
+    s.live.links = Some(Box::new(Fake { installed: true, claimable: false, state: state.clone() }));
+    s.invite_links_startup();
+    assert!(state.lock().unwrap().calls.is_empty());
 }

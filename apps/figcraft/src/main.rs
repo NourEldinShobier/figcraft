@@ -401,9 +401,10 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(args)
 }
 
+/// Files named on the command line open in the background, behind the progress card.
 fn open_startup_files(app: &mut FigApp, files: &[String]) {
     for path in files {
-        app.run_user("file.open", json!({"path": path}));
+        figcraft_ui_egui::pending_open::open_in_background(app, path);
     }
 }
 
@@ -535,7 +536,6 @@ fn main() -> eframe::Result {
     // report or retry prompt just like File > Open.
     figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
     let mut fig = FigApp::new(session, Box::new(svc));
-    open_startup_files(&mut fig, &args.files);
     let session = &mut fig.session;
     let mut opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
     // Documents a crashed or killed run left unsaved come back; this run keeps its own copies.
@@ -556,7 +556,7 @@ fn main() -> eframe::Result {
         session.live.links = figcraft_collab_net::links::system();
         session.invite_links_startup();
     }
-    let mut failed_open = None;
+    let mut reopen = Vec::new();
     // The windows and tabs from last time; preferences kept before windows were have only the
     // open files.
     let saved_main = session.prefs.session.windows.first().cloned();
@@ -564,14 +564,10 @@ fn main() -> eframe::Result {
     let start = if saved_main.is_some() {
         // A fallback window leaves the restoring mark to the profile's owner.
         let marks = services::config_dir().filter(|_| !follower);
-        services::start_session(marks.as_deref(), session, args.fresh)
+        services::plan_session(marks.as_deref(), session, args.fresh)
     } else {
         if reopens_files(first_run, session.prefs.start_on_home || args.fresh) {
-            for (path, e) in session.reopen_files() {
-                log::error!("{path}: {e}");
-                let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-                failed_open = Some(format!("{name}: {e}"));
-            }
+            reopen = session.reopen_plan();
         }
         services::Start::Fresh
     };
@@ -583,7 +579,10 @@ fn main() -> eframe::Result {
     // The home screen offers the last session after a run that didn't get through restoring it;
     // a restored online file on its way from its server is this run's file.
     let offered = start == services::Start::Guarded;
-    if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) && !offered && session.restore.joining().next().is_none() {
+    // Files that open in the background (restored, reopened, named on the command line) are not
+    // there yet: a new file would only be in their way.
+    let background = start == services::Start::Restore || !reopen.is_empty() || !args.files.is_empty();
+    if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) && !offered && !background && session.restore.joining().next().is_none() {
         let _ = session.execute("file.new", &json!({}));
     }
     if nightly {
@@ -602,9 +601,14 @@ fn main() -> eframe::Result {
     // listed.
     fig.ui.font_checks = opened;
     fig.note_recovered(recovered.copies);
-    if let Some(message) = failed_open {
-        fig.show_error(message);
+    // The last run's files and windows come first and a file named now after them, which keeps it in front.
+    if start == services::Start::Restore {
+        figcraft_ui_egui::pending_open::restore_in_background(&mut fig);
     }
+    for (path, front) in &reopen {
+        figcraft_ui_egui::pending_open::reopen_in_background(&mut fig, path, *front);
+    }
+    open_startup_files(&mut fig, &args.files);
     if let Some(link) = &args.join {
         figcraft_ui_egui::live::open_invite(&mut fig, link);
     }

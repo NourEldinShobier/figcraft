@@ -504,7 +504,20 @@ pub enum Start {
 /// or stay on offer (`session.restore` later, the home screen's button) when this run starts
 /// without them. A mark left by the last run means it never got through: this run doesn't try
 /// again by itself.
+#[cfg(test)]
 pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> Start {
+    let start = plan_session(dir, session, fresh);
+    if start == Start::Restore
+        && let Err(e) = session.execute("session.restore", &json!({}))
+    {
+        log::error!("session restore: {e}");
+    }
+    start
+}
+
+/// [`start_session`] up to the restore: [`Start::Restore`] means the caller runs `session.restore`
+/// (the window reads its files on workers first), the restoring mark is already up.
+pub fn plan_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> Start {
     let crashed = dir.is_some_and(|d| d.join(RESTORING).exists());
     if let Some(d) = dir.filter(|_| crashed) {
         mark_restoring(d, false);
@@ -519,9 +532,6 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
     }
     if let Some(d) = dir {
         mark_restoring(d, true);
-    }
-    if let Err(e) = session.execute("session.restore", &json!({})) {
-        log::error!("session restore: {e}");
     }
     Start::Restore
 }

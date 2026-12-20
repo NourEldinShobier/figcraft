@@ -237,6 +237,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::pending_open::pending_opens(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
     crate::opening::card(app, ctx);
+    crate::node_link::show(app, ctx);
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);

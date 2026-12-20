@@ -55,6 +55,8 @@ mod transition;
 #[cfg(test)]
 use chrome::choose_device;
 pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
+#[cfg(test)]
+pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
@@ -123,6 +125,8 @@ struct Anim {
     /// Started by a drag: while the pointer stays down the transition follows it (where the drag
     /// began, the unit vector it moves along and the distance that completes it, screen points).
     follow: Option<(Pos2, Vec2, f32)>,
+    /// A frame of it has been drawn (a Smart Animate's clock starts once its first frame is ready).
+    shown: bool,
 }
 
 /// What a wheel or drag scrolls: a frame with overflow (offsets in page units), or the whole view
@@ -291,6 +295,18 @@ pub struct Presenter {
     scroll_anim: Option<ScrollAnim>,
     anim: Option<Anim>,
     anim_tex: Option<egui::TextureHandle>,
+    /// The fraction of the device resolution smart-animate frames are rendered at, so a heavy
+    /// frame still renders within [`draw::ANIM_FRAME_MS`] and the motion keeps its in-between
+    /// frames (see [`draw::next_anim_detail`]). Kept from one transition to the next.
+    anim_detail: f64,
+    /// Tests: the milliseconds a smart-animate frame takes at a resolution, in place of the
+    /// measured time.
+    #[cfg(test)]
+    anim_cost: Option<fn(f64) -> f64>,
+    /// Tests: every image the player uploads to draw, in order: a smart-animate frame (None) or a
+    /// screen's texture.
+    #[cfg(test)]
+    uploaded: Vec<(Option<NodeId>, egui::ColorImage)>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
@@ -391,6 +407,11 @@ impl Presenter {
             scroll_anim: None,
             anim: None,
             anim_tex: None,
+            anim_detail: 1.0,
+            #[cfg(test)]
+            anim_cost: None,
+            #[cfg(test)]
+            uploaded: Vec::new(),
             temp: None,
             textures: HashMap::new(),
             detail: None,

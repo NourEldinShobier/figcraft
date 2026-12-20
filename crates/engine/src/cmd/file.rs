@@ -45,7 +45,7 @@ pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
 pub(crate) use open::open;
-pub use open::{LoadJob, MAX_RECENT, Preloaded, same_open_file};
+pub use open::{LoadJob, MAX_RECENT, Preloaded, link_file, local_figcraft, same_open_file};
 use open::{import, open_recent, refresh, revert};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]

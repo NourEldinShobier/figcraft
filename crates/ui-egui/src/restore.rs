@@ -186,8 +186,9 @@ pub(crate) fn keep(app: &mut FigApp, ctx: &Context) {
             crate::repaint_in(ctx, at - now);
         }
     }
-    // A window on its way out isn't how the app was left.
-    if app.ui.quit || app.session.restore.placing.is_some() {
+    // A window on its way out isn't how the app was left, and nor is one whose files are still
+    // being read: its tabs are not there yet.
+    if app.ui.quit || app.session.restore.placing.is_some() || app.is_opening() {
         return;
     }
     let session = snapshot(app);
@@ -240,8 +241,37 @@ impl FigApp {
     pub fn restore_last(&mut self) {
         self.services.restoring(true);
         let _ = self.run("session.restore", json!({}));
+        self.after_restore();
+    }
+
+    /// [`restore_last`](Self::restore_last) with the files read on workers: the session comes back
+    /// when they are ready, and the window keeps drawing meanwhile.
+    pub fn restore_last_in(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.services.restoring(true);
+            if crate::opening::start_restore_user(self, ctx) {
+                return;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+        self.restore_last();
+    }
+
+    /// What follows the session coming back: leave the home screen when there are files.
+    pub(crate) fn after_restore(&mut self) {
         self.ui.home = !self.has_files();
         self.restore.leave_home = self.ui.home && self.session.restore.joining().next().is_some();
+    }
+
+    /// Files are still being read, or wait for their turn to be.
+    pub fn is_opening(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.opening.is_empty() {
+            return true;
+        }
+        !self.ui.pending_opens.is_empty()
     }
 
     /// The last run's session is on offer (this run started without it).

@@ -32,8 +32,25 @@ pub(crate) const MAX_LOADS: usize = 3;
 enum Waiter {
     /// The person (a dialog, a recent file, a drop): `command` runs as the user's, with its report.
     User { command: &'static str, params: Value },
-    /// A control-channel or MCP `engine.execute`: answered once the file is open.
+    /// A control-channel or MCP call: answered once the file is open.
     Control(ControlRequest),
+    /// A `window.new` the person asked for with a file: the window opens once the file is decoded.
+    NewWindow(String),
+    /// One of the files of a session being restored ([`Group`]): it is only decoded here.
+    Restore(u64),
+}
+
+/// The files a `session.restore` reads, decoded on workers first so the command itself finds them
+/// ready and makes the tabs and windows without reading anything.
+struct Group {
+    id: u64,
+    /// Files still being decoded.
+    remaining: usize,
+    /// A file's open was cancelled or its worker never started: the session is not restored.
+    aborted: bool,
+    paths: Vec<String>,
+    /// The call to run when every file is ready.
+    then: Option<Waiter>,
 }
 
 enum State {
@@ -50,6 +67,8 @@ struct Entry {
     state: State,
     /// The window the open was asked in: the tab is made there, and only that window shows the card.
     window: u64,
+    /// The contents came with the call: `path` is the name, and nothing else opens the same file.
+    data: bool,
     /// The calls that asked for this file, in order: the first makes the tab, a later one finds it.
     waiters: Vec<Waiter>,
 }
@@ -61,9 +80,11 @@ pub(crate) type BeforeLoad = Arc<dyn Fn(&str) + Send + Sync>;
 /// The files being opened, in the order they were asked for.
 pub(crate) struct Opening {
     entries: Vec<Entry>,
+    groups: Vec<Group>,
     tx: Sender<(u64, Preloaded)>,
     rx: Receiver<(u64, Preloaded)>,
     next: u64,
+    next_group: u64,
     /// Workers still running, closed entries' too: they hold a decoded file's memory and a thread
     /// until they end, so they count against [`MAX_LOADS`].
     live: Arc<AtomicUsize>,
@@ -77,9 +98,11 @@ impl Default for Opening {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             entries: Vec::new(),
+            groups: Vec::new(),
             tx,
             rx,
             next: 0,
+            next_group: 0,
             live: Arc::default(),
             #[cfg(test)]
             before_load: None,
@@ -147,7 +170,8 @@ fn start(app: &mut FigApp, ctx: &Context, params: &Value, roots: Option<Arc<Root
     let job = figcraft_engine::file_access::confined(roots.as_ref(), || app.session.open_job(params));
     let Ok(Some(job)) = job else { return Some(waiter) };
     let opening = &mut app.opening;
-    if let Some(entry) = opening.entries.iter_mut().find(|e| same_open_file(&e.path, job.path())) {
+    let data = job.is_data();
+    if !data && let Some(entry) = opening.entries.iter_mut().find(|e| !e.data && same_open_file(&e.path, job.path())) {
         entry.waiters.push(waiter);
         return None;
     }
@@ -155,7 +179,7 @@ fn start(app: &mut FigApp, ctx: &Context, params: &Value, roots: Option<Arc<Root
     let label = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
     opening.next += 1;
     let window = app.windows.current;
-    opening.entries.push(Entry { seq: opening.next, path, label, state: State::Waiting(job), window, waiters: vec![waiter] });
+    opening.entries.push(Entry { seq: opening.next, path, label, state: State::Waiting(job), window, data, waiters: vec![waiter] });
     ctx.request_repaint();
     None
 }
@@ -165,11 +189,13 @@ fn start(app: &mut FigApp, ctx: &Context, params: &Value, roots: Option<Arc<Root
 pub(crate) fn start_user(app: &mut FigApp, ctx: &Context, pending: PendingOpen) -> Option<PendingOpen> {
     let params = &pending.params;
     let plain = match pending.command {
-        "file.open" => pending.target.is_none() && params.get("path").is_some(),
+        "file.open" => pending.target.is_none() && (params.get("path").is_some() || params.get("data").is_some()),
         // `index`, `clear` and `remove` act on the recent list: they run as they are.
         "file.openRecent" => {
             pending.target.is_none() && params.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "path" | "higherFigLimits")))
         }
+        // The whole saved session, as the start restores it.
+        "session.restore" => pending.target.is_none() && params.as_object().is_some_and(|o| o.is_empty()),
         _ => false,
     };
     if !plain {
@@ -179,36 +205,125 @@ pub(crate) fn start_user(app: &mut FigApp, ctx: &Context, pending: PendingOpen) 
     let job_params = json!({"path": params.get("path"), "higherFigLimits": params.get("higherFigLimits")});
     let job_params = if pending.command == "file.open" { params.clone() } else { job_params };
     let waiter = Waiter::User { command: pending.command, params: pending.params.clone() };
-    start(app, ctx, &job_params, roots, waiter).map(|_| pending)
+    let given_back = if pending.command == "session.restore" {
+        start_restore(app, ctx, params, roots, waiter)
+    } else {
+        start(app, ctx, &job_params, roots, waiter)
+    };
+    given_back.map(|_| pending)
 }
 
-/// A control-channel `file.open` runs off the UI thread; the request is answered once the file is
-/// open. Returns the request when it must run as it is.
+/// A control-channel `file.open`, `ui.open`, `window.new` with a file or `session.restore` reads its
+/// files off the UI thread; the request is answered once they are open. Returns the request when it
+/// must run as it is.
 pub(crate) fn dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<ControlRequest> {
+    let roots = r.roots.clone().or_else(|| app.automation_roots.clone());
+    let back = |waiter: Option<Waiter>| match waiter {
+        Some(Waiter::Control(r)) => Some(r),
+        _ => None,
+    };
+    if r.method != "engine.execute" {
+        // `ui.open` and `window.new` name the file themselves.
+        let params = json!({"path": r.params.get("path")});
+        return back(start(app, ctx, &params, roots, Waiter::Control(r)));
+    }
     // A `document` names another file for the call to act on: not an open of a new file.
     if r.params.get("document").is_some_and(|d| !d.is_null()) {
         return Some(r);
     }
     let params = r.params.get("params").cloned().unwrap_or_else(|| json!({}));
-    let roots = r.roots.clone().or_else(|| app.automation_roots.clone());
-    match start(app, ctx, &params, roots, Waiter::Control(r)) {
-        Some(Waiter::Control(r)) => Some(r),
-        _ => None,
+    if r.params.get("command").and_then(Value::as_str) == Some("session.restore") {
+        return back(start_restore(app, ctx, &params, roots, Waiter::Control(r)));
+    }
+    back(start(app, ctx, &params, roots, Waiter::Control(r)))
+}
+
+/// Whether `r` is an open [`dispatch`] reads on a worker: `file.open` or `session.restore` through
+/// `engine.execute`, `ui.open` (not queued, which has a card of its own) and `window.new` with a file.
+pub(crate) fn is_open(r: &ControlRequest) -> bool {
+    let named = r.params.get("path").is_some_and(Value::is_string);
+    match r.method.as_str() {
+        "engine.execute" => matches!(r.params.get("command").and_then(Value::as_str), Some("file.open" | "session.restore")),
+        "ui.open" => named && r.params.get("queued").and_then(Value::as_bool) != Some(true),
+        "window.new" => named && r.params.get("index").is_none(),
+        _ => false,
     }
 }
 
-/// Whether `r` is a plain `file.open`.
-pub(crate) fn is_open(r: &ControlRequest) -> bool {
-    r.method == "engine.execute" && r.params.get("command").and_then(Value::as_str) == Some("file.open")
+/// A `window.new` the person asked for with a file: the window opens when the file is decoded.
+/// Gives the path back when it must open right away.
+pub(crate) fn start_new_window<'a>(app: &mut FigApp, ctx: &Context, path: &'a str) -> Option<&'a str> {
+    let roots = figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone());
+    start(app, ctx, &json!({"path": path}), roots, Waiter::NewWindow(path.to_owned())).map(|_| path)
+}
+
+/// Restore the session as the person asked: its files are read on workers first, and the restore
+/// itself runs once they are ready. Returns `false` when it must run as it is.
+pub(crate) fn start_restore_user(app: &mut FigApp, ctx: &Context) -> bool {
+    let roots = figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone());
+    let then = Waiter::User { command: "session.restore", params: json!({}) };
+    start_restore(app, ctx, &json!({}), roots, then).is_none()
+}
+
+/// Queue the files `session.restore` with `params` reads; `then` runs when all are decoded. Gives
+/// `then` back when there is nothing to read ahead (the files are open, or none has a path).
+fn start_restore(app: &mut FigApp, ctx: &Context, params: &Value, roots: Option<Arc<Roots>>, then: Waiter) -> Option<Waiter> {
+    let Ok(paths) = figcraft_engine::file_access::confined(roots.as_ref(), || app.session.restore_paths(params)) else { return Some(then) };
+    app.opening.next_group += 1;
+    let id = app.opening.next_group;
+    let mut queued = Vec::new();
+    for path in paths {
+        if start(app, ctx, &json!({"path": path}), roots.clone(), Waiter::Restore(id)).is_none() {
+            queued.push(path);
+        }
+    }
+    if queued.is_empty() {
+        return Some(then);
+    }
+    app.opening.groups.push(Group { id, remaining: queued.len(), aborted: false, paths: queued, then: Some(then) });
+    None
+}
+
+/// A file of group `id` is decoded (or its open ended): run the restore after the last one.
+fn member_done(app: &mut FigApp, ctx: &Context, id: u64, aborted: bool) {
+    let Some(i) = app.opening.groups.iter().position(|g| g.id == id) else { return };
+    let group = &mut app.opening.groups[i];
+    group.aborted |= aborted;
+    group.remaining = group.remaining.saturating_sub(1);
+    if group.remaining > 0 {
+        return;
+    }
+    let group = app.opening.groups.remove(i);
+    for path in &group.paths {
+        app.session.drop_preloaded(path);
+    }
+    // An aborted restore leaves the saved session on offer, so keep() doesn't overwrite it with
+    // this window's empty tabs once nothing is opening.
+    if group.aborted && app.session.restore.last.is_none() && app.session.prefs.session.tabs() > 0 {
+        app.session.restore.last = Some(app.session.prefs.session.clone());
+    }
+    match group.then {
+        Some(Waiter::Control(r)) if group.aborted => {
+            let _ = r.reply.send(ControlReply { id: r.id, result: Err("the session was not restored: opening a file was cancelled".into()) });
+        }
+        Some(waiter) if !group.aborted => {
+            let _ = run(app, ctx, waiter);
+        }
+        _ => {}
+    }
 }
 
 /// Close the entry `seq`: nothing is opened for it, and whoever waits on it is told.
-pub(crate) fn cancel(app: &mut FigApp, seq: u64) {
+pub(crate) fn cancel(app: &mut FigApp, ctx: &Context, seq: u64) {
     let Some(i) = app.opening.entries.iter().position(|e| e.seq == seq) else { return };
     let entry = app.opening.entries.remove(i);
     for waiter in entry.waiters {
-        if let Waiter::Control(r) = waiter {
-            let _ = r.reply.send(ControlReply { id: r.id, result: Err(format!("{} was not opened: the open was cancelled", entry.label)) });
+        match waiter {
+            Waiter::Control(r) => {
+                let _ = r.reply.send(ControlReply { id: r.id, result: Err(format!("{} was not opened: the open was cancelled", entry.label)) });
+            }
+            Waiter::Restore(id) => member_done(app, ctx, id, true),
+            Waiter::User { .. } | Waiter::NewWindow(_) => {}
         }
     }
 }
@@ -265,6 +380,7 @@ fn spawn_waiting(app: &mut FigApp, ctx: &Context) {
         }
     }
     for (seq, why) in failed {
+        let ctx = ctx.clone();
         let Some(i) = app.opening.entries.iter().position(|e| e.seq == seq) else { continue };
         let entry = app.opening.entries.remove(i);
         let why = format!("couldn't start the worker that opens {}: {why}", entry.label);
@@ -274,6 +390,8 @@ fn spawn_waiting(app: &mut FigApp, ctx: &Context) {
                     let _ = r.reply.send(ControlReply { id: r.id, result: Err(why.clone()) });
                 }
                 Waiter::User { .. } => app.show_error(why.clone()),
+                Waiter::NewWindow(_) => app.toast(why.clone()),
+                Waiter::Restore(id) => member_done(app, &ctx, id, true),
             }
         }
     }
@@ -312,7 +430,13 @@ fn finish_front(app: &mut FigApp, ctx: &Context) {
     app.session.preload(*loaded);
     // What the first call that failed said, and whether it was a person's (already shown to them).
     let mut failure: Option<(String, bool)> = None;
+    let restoring = entry.waiters.iter().any(|w| matches!(w, Waiter::Restore(_)));
     for waiter in entry.waiters {
+        // Its restore reads the decoded file: it stays until the whole session is there.
+        if let Waiter::Restore(id) = waiter {
+            member_done(app, ctx, id, false);
+            continue;
+        }
         // The first call that failed said why; the others have nothing more to open.
         if let Some((why, shown)) = &failure {
             match waiter {
@@ -320,7 +444,8 @@ fn finish_front(app: &mut FigApp, ctx: &Context) {
                     let _ = r.reply.send(ControlReply { id: r.id, result: Err(why.clone()) });
                 }
                 Waiter::User { .. } if !shown => app.show_error(why.clone()),
-                Waiter::User { .. } => {}
+                Waiter::NewWindow(_) => app.toast(why.clone()),
+                Waiter::User { .. } | Waiter::Restore(_) => {}
             }
             continue;
         }
@@ -329,7 +454,9 @@ fn finish_front(app: &mut FigApp, ctx: &Context) {
             failure = Some((why, by_person));
         }
     }
-    app.session.drop_preloaded(&entry.path);
+    if !restoring {
+        app.session.drop_preloaded(&entry.path);
+    }
     ctx.request_repaint();
 }
 
@@ -337,12 +464,26 @@ fn finish_front(app: &mut FigApp, ctx: &Context) {
 fn run(app: &mut FigApp, ctx: &Context, waiter: Waiter) -> Result<Value, String> {
     match waiter {
         Waiter::User { command, params } => {
+            let before: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
             let result = app.run_user_reporting(command, params);
-            if result.is_ok() {
+            if command == "session.restore" {
+                // The files it brought back are the person's: their missing fonts are listed.
+                let new = app.session.docs.iter().map(|d| d.uid).filter(|u| !before.contains(u)).collect::<Vec<_>>();
+                app.ui.font_checks.extend(new);
+                app.after_restore();
+            } else if result.is_ok() {
                 app.ui.home = false;
             }
             result
         }
+        Waiter::NewWindow(path) => {
+            let result = crate::windows::open(app, ctx, None, Some(&path), None).map(|id| json!({"window": id}));
+            if let Err(why) = &result {
+                app.toast(why.clone());
+            }
+            result
+        }
+        Waiter::Restore(_) => Ok(Value::Null),
         Waiter::Control(r) => {
             let before = app.control_synthetic;
             app.control_synthetic = true;
@@ -389,7 +530,7 @@ pub(crate) fn card(app: &mut FigApp, ctx: &Context) {
         });
     });
     if let Some(seq) = closed {
-        cancel(app, seq);
+        cancel(app, ctx, seq);
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
 }

@@ -15,6 +15,15 @@ impl Session {
         self.prefs.front_file = path(self.active);
     }
 
+    /// The files [`reopen_files`](Self::reopen_files) would open, in tab order, each with whether it
+    /// is the one that was in front: a caller that opens them off-thread passes `activate` so only
+    /// that one takes the front.
+    pub fn reopen_plan(&self) -> Vec<(String, bool)> {
+        let front = self.prefs.front_file.as_deref();
+        let exists = |p: &&String| crate::file_access::exists(p);
+        self.prefs.open_files.iter().filter(exists).map(|p| (p.clone(), Some(p.as_str()) == front)).collect()
+    }
+
     /// Open the files [`remember_open_files`](Self::remember_open_files) kept, then bring the one
     /// that was in front forward. A file that is no longer there is skipped; the others that don't
     /// open come back with why. A file already open (a recovered copy, one named at start) keeps

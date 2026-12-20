@@ -1047,13 +1047,15 @@ fn tools() -> Vec<Value> {
         tool(
             "copy_between_documents",
             "Copy layers between files",
-            "Copy layers from one open file into another (engine `edit.copy` in `from`, `edit.paste` in `to`) without switching either tab or changing either selection. Name the layers with `ids` or `where` (the node.find filters, run in `from`), exactly one of them. They are pasted at the top level of the page `to` shows, or into `parent` (a layer of `to`), in place or with their top-left at page coordinates `x`, `y` (both). Returns {copied, newIds, from, to}. The copy is not a move: the originals stay.",
+            "Copy layers from one open file into another (engine `edit.copy` in `from`, `edit.paste` in `to`) without switching either tab or changing either selection. Name the layers with `ids` or `where` (the node.find filters, run in `from`), exactly one of them. They are pasted at the top level of the page `to` shows, or into `parent` (a layer of `to`), in place or with their top-left at page coordinates `x`, `y` (both). Returns {copied, newIds, from, to}. The copy is not a move: the originals stay. With `page` (a page id of `from`, from page.list) instead of `ids`/`where`, the whole page is copied (engine `page.copy` in `from`, `page.paste` in `to`): its layers, colour (and a variable it follows, when `to` has it), guides, flows, prototype settings and timeline. It becomes a new page after the one `to` shows, and `to` then shows it; returns {page, from, to}.",
             obj(
                 json!({
                     "from": id_schema("The file to copy from: its id (doc.list) or path"),
                     "to": id_schema("The file to paste into: its id (doc.list) or path"),
                     "ids": ids_schema("Layers of `from` to copy"),
                     "where": where_schema(),
+                    "page": id_schema("A page of `from` to copy whole, instead of layers (not with ids, where, parent, x, y)"),
+                    "name": string("With `page`: the new page's name (default: the copied page's)"),
                     "parent": id_schema("A frame, group or section of `to` to paste into (default: its current page)"),
                     "x": num("Page x of the pasted layers' top-left in `to` (with y; default: where they were)"),
                     "y": num("Page y of the pasted layers' top-left in `to` (with x)"),
@@ -3120,6 +3122,21 @@ fn copy_between_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
     // Both files must be there before anything is read, and the error says which one is not.
     InDocument { inner: &mut *b, document: from.clone() }.call("doc.revision", json!({})).map_err(in_source)?;
     InDocument { inner: &mut *b, document: to.clone() }.call("doc.revision", json!({})).map_err(in_target)?;
+    if let Some(page) = a.get("page").filter(|p| !p.is_null()) {
+        // A whole page: `page.copy` in `from`, `page.paste` in `to` (a new page after the one `to` shows).
+        if ["ids", "where", "parent", "x", "y"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err("`page` copies a whole page: do not pass `ids`, `where`, `parent`, `x` or `y`".into());
+        }
+        let mut source = InDocument { inner: &mut *b, document: from.clone() };
+        exec(&mut source, "page.copy", json!({"id": page, "keepSelection": true})).map_err(in_source)?;
+        let mut params = json!({"keepSelection": true});
+        if let Some(name) = s_arg(a, "name")? {
+            params["name"] = json!(name);
+        }
+        let mut dest = InDocument { inner: &mut *b, document: to.clone() };
+        let pasted = exec(&mut dest, "page.paste", params).map_err(in_target)?;
+        return Ok(ToolResult::json(&json!({"page": pasted.get("id").cloned().unwrap_or(Value::Null), "from": from, "to": to})));
+    }
     let mut source = InDocument { inner: &mut *b, document: from.clone() };
     let (ids, total) = targets(&mut source, a, MAX_NODES_READ).map_err(in_source)?;
     if ids.is_empty() {

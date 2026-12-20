@@ -166,6 +166,29 @@ fn copy_between_documents_pastes_into_the_other_file_and_touches_neither_tab() {
 }
 
 #[test]
+fn copy_between_documents_copies_a_whole_page_and_keeps_both_tabs() {
+    let mut c = Client::new();
+    let (a, b, d) = three(&mut c);
+    card(&mut c, &a, true);
+    let page = c.ok("inspect_document", json!({"depth": 0, "document": a}))["currentPage"].clone();
+    let pages_before = c.ok("run_command", json!({"command": "page.list", "params": {}, "document": b})).as_array().unwrap().len();
+    let r = c.ok("copy_between_documents", json!({"from": a, "to": b, "page": page, "name": "Moved"}));
+    assert_eq!((r["from"].clone(), r["to"].clone()), (a.clone(), b.clone()), "{r}");
+    let rows = c.ok("run_command", json!({"command": "page.list", "params": {}, "document": b}));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), pages_before + 1);
+    let new = rows.iter().find(|p| p["id"] == r["page"]).unwrap();
+    assert_eq!((new["name"].clone(), new["children"].clone()), (json!("Moved"), json!(1)), "{new}");
+    assert_eq!(total(&mut c, &a, "Card"), 1, "the original stays");
+    assert_eq!(active(&mut c), d);
+    for extra in [json!({"ids": [1]}), json!({"x": 1, "y": 2}), json!({"parent": 1})] {
+        let mut args = json!({"from": a, "to": b, "page": page});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(c.err("copy_between_documents", args).contains("whole page"));
+    }
+}
+
+#[test]
 fn copy_between_documents_checks_its_arguments() {
     let mut c = Client::new();
     let (a, b, _) = three(&mut c);
@@ -311,7 +334,7 @@ fn the_new_tools_are_registered_documented_and_in_the_instructions() {
     let docs = include_str!("../../../../docs/mcp.md");
     for row in [
         "| `use_document {document}` |",
-        r"| `copy_between_documents {from, to, ids \| where, parent?, x?, y?}` |",
+        r"| `copy_between_documents {from, to, ids \| where \| page, parent?, x?, y?, name?}` |",
         "| `checkpoint {name?, description?}` |",
         "| `list_versions {limit?}` |",
         "| `restore_version {id, confirm}` |",

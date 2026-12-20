@@ -86,8 +86,18 @@ pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
 /// `external`: the link was handed over by the OS (a browser, Explorer), so it never opens a file.
 pub(crate) fn open_node_link(app: &mut FigApp, text: &str, external: bool) -> bool {
     let t = text.trim();
-    if figcraft_doc::NodeId::strip_link_prefix(t).is_none() {
-        return false;
+    match crate::node_link::classify(&app.session, t) {
+        crate::node_link::Verdict::NotALink => return false,
+        // From outside the app, a file that is not open waits for the person's answer.
+        crate::node_link::Verdict::Ask(req) if external => {
+            app.ui.node_link.confirm = Some(req);
+            return true;
+        }
+        crate::node_link::Verdict::Refuse(why) if external => {
+            app.show_error(crate::i18n::trf("Can't open the link: {why}", &[("why", &why)]));
+            return true;
+        }
+        _ => {}
     }
     // The layer's name is shown: ids are per file, so a link from another file lands on a wrong hit visibly.
     if let Some(v) = app.run("node.open", json!({"link": t, "external": external}))

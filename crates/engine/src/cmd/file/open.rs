@@ -87,6 +87,26 @@ fn tab_for(s: &Session, path: &str) -> Option<usize> {
     s.docs.iter().position(|d| d.path.as_deref().is_some_and(|tab| is_that_file(tab, path)))
 }
 
+/// A link may come from a web page: only a local `.figcraft` path is read, never a UNC share.
+pub fn local_figcraft(f: &str) -> bool {
+    !f.starts_with("\\\\") && !f.starts_with("//") && f.to_ascii_lowercase().ends_with(".figcraft")
+}
+
+/// The canonical path of the file a link from outside names, once it is a local `.figcraft` file
+/// that exists (no UNC share, also not through a link); the error says what is wrong.
+pub fn link_file(f: &str) -> std::result::Result<String, String> {
+    if !local_figcraft(f) {
+        return Err("`file` must be a local .figcraft path".into());
+    }
+    let canon = crate::file_access::canonical(f).map_err(|_| format!("{f} doesn't exist"))?.to_string_lossy().into_owned();
+    // Windows spells a canonical path `\\?\C:\…`; a share is `\\?\UNC\…`.
+    let plain = canon.strip_prefix(r"\\?\").unwrap_or(&canon).to_owned();
+    if !local_figcraft(&plain) || !crate::file_access::metadata(&plain).is_ok_and(|m| m.is_file()) {
+        return Err("`file` must be a local .figcraft file".into());
+    }
+    Ok(plain)
+}
+
 /// Whether `a` and `b` name the same file (the check `file.open` makes against its tabs).
 pub fn same_open_file(a: &str, b: &str) -> bool {
     a == b || is_that_file(a, b)
@@ -101,6 +121,8 @@ pub struct LoadJob {
     higher: bool,
     /// The file access roots of the call that asked: the worker reads under them.
     roots: Option<Arc<crate::file_access::Roots>>,
+    /// The contents (base64) of a file that comes as `data`: `path` is then its name.
+    data: Option<String>,
 }
 
 /// A decoded file, ready to become a tab: the document, and what `file.open` says about it.
@@ -113,11 +135,14 @@ pub struct Opened {
     message: Option<String>,
     warnings: bool,
     retryable: bool,
+    /// Made from `data`: there is no file to remember.
+    from_data: bool,
 }
 
 /// What a [`LoadJob`] made, errors included: `file.open` for the same path returns exactly it.
 pub struct Preloaded {
     path: String,
+    from_data: bool,
     result: Result<Opened>,
 }
 
@@ -128,8 +153,14 @@ impl Preloaded {
 }
 
 impl LoadJob {
+    /// The file's path, or its name when it comes as `data`.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Whether the contents come with the call (`data`) rather than from a file on disk.
+    pub fn is_data(&self) -> bool {
+        self.data.is_some()
     }
 
     /// Read and decode the file on this thread, under the roots of the call that asked. A panic is
@@ -137,11 +168,26 @@ impl LoadJob {
     pub fn run(self) -> Preloaded {
         let path = self.path.clone();
         let roots = self.roots.clone();
+        let from_data = self.data.is_some();
         let result = crate::file_access::confined(roots.as_ref(), || crate::guard::run("file.open", || self.decode()));
-        Preloaded { path, result }
+        Preloaded { path, from_data, result }
     }
 
-    fn decode(self) -> Result<Opened> {
+    fn decode_data(self, data: &str) -> Result<Opened> {
+        let name = self.path;
+        let data = data.split_once(',').map_or(data, |(_, b)| b);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
+        let (loaded, rest, retryable) = load_with(&bytes, &name, self.variables.as_ref(), &figcraft_format::rest::no_images, self.higher)?;
+        let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
+        let summary = import_summary(&loaded.doc);
+        let ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
+        Ok(Opened { path: name, ds, summary, issues: loaded.issues, message: None, warnings, retryable, from_data: true })
+    }
+
+    fn decode(mut self) -> Result<Opened> {
+        if let Some(data) = self.data.take() {
+            return self.decode_data(&data);
+        }
         let path = self.path;
         // Stamped before reading: a change made during the read makes the next save refuse.
         let on_disk = crate::library::stat(&path).ok();
@@ -160,7 +206,7 @@ impl LoadJob {
             .with_branches(loaded.branches)
             .with_images_left_in_file(&path, images_left_out);
         ds.on_disk = on_disk.filter(|_| native);
-        Ok(Opened { path, ds, summary, issues: loaded.issues, message, warnings, retryable })
+        Ok(Opened { path, ds, summary, issues: loaded.issues, message, warnings, retryable, from_data: false })
     }
 }
 
@@ -171,23 +217,27 @@ impl Session {
     /// the cheap checks `file.open` makes first, so a path that isn't allowed fails here.
     pub fn open_job(&self, p: &Value) -> Result<Option<LoadJob>> {
         let variables = variables_param("file.open", p, false)?;
-        let Some(path) = string(p, "path") else { return Ok(None) };
         // A dry run, a `where` and the like are the command's to handle: it runs as it is.
         if crate::session::generic::has_generic("file.open", p) {
             return Ok(None);
         }
+        let Some(path) = string(p, "path") else {
+            let (Some(data), Some(name)) = (string(p, "data"), string(p, "name")) else { return Ok(None) };
+            let higher = boolean(p, "higherFigLimits").unwrap_or(false);
+            return Ok(Some(LoadJob { path: name, variables, higher, roots: None, data: Some(data) }));
+        };
         crate::file_access::allow(&path, crate::file_access::Access::Read)?;
         if tab_for(self, &path).is_some() {
             return Ok(None);
         }
         let higher = boolean(p, "higherFigLimits").unwrap_or(false);
-        Ok(Some(LoadJob { path, variables, higher, roots: crate::file_access::current() }))
+        Ok(Some(LoadJob { path, variables, higher, roots: crate::file_access::current(), data: None }))
     }
 
     /// Keep a decoded file for the next `file.open` of its path, which uses it instead of reading
     /// the file again (once).
     pub fn preload(&mut self, done: Preloaded) {
-        self.preloaded.retain(|p| p.path != done.path);
+        self.preloaded.retain(|p| !(p.path == done.path && p.from_data == done.from_data));
         self.preloaded.push(done);
     }
 
@@ -196,8 +246,8 @@ impl Session {
         self.preloaded.retain(|p| p.path != path);
     }
 
-    fn take_preloaded(&mut self, path: &str) -> Option<Result<Opened>> {
-        let i = self.preloaded.iter().position(|p| p.path == path)?;
+    pub(crate) fn take_preloaded(&mut self, path: &str, from_data: bool) -> Option<Result<Opened>> {
+        let i = self.preloaded.iter().position(|p| p.path == path && p.from_data == from_data)?;
         Some(self.preloaded.remove(i).result)
     }
 }
@@ -210,7 +260,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if string(p, "path").is_none()
         && let Some(d) = string(p, "data")
     {
-        return open_data(s, &d, p, variables.as_ref(), activate);
+        return open_data(s, d, p, variables, activate);
     }
     let path = req_string("file.open", p, "path")?;
     crate::file_access::allow(&path, crate::file_access::Access::Read)?;
@@ -254,16 +304,18 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"index": i, "id": id, "reloaded": true}));
     }
     // Decoded already (on a worker) when the app asked for it ahead; else here.
-    let opened = match s.take_preloaded(&path) {
+    let opened = match s.take_preloaded(&path, false) {
         Some(done) => done?,
-        None => LoadJob { path, variables, higher: boolean(p, "higherFigLimits").unwrap_or(false), roots: None }.decode()?,
+        None => LoadJob { path, variables, higher: boolean(p, "higherFigLimits").unwrap_or(false), roots: None, data: None }.decode()?,
     };
     Ok(finish_open(s, opened, activate))
 }
 
 /// Put a decoded file in a tab of its own.
 fn finish_open(s: &mut Session, o: Opened, activate: bool) -> Value {
-    remember(s, &o.path);
+    if !o.from_data {
+        remember(s, &o.path);
+    }
     if o.message.is_some() {
         s.message = o.message;
     }
@@ -493,22 +545,14 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
 
 /// [`open`] for a file given as base64 `data` (a file dropped without a path on disk): `name` tells
 /// the format. It opens as a new document with no path, so the first save asks where to put it.
-fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>, activate: bool) -> Result<Value> {
+fn open_data(s: &mut Session, data: String, p: &Value, variables: Option<Value>, activate: bool) -> Result<Value> {
     let name = req_string("file.open", p, "name")?;
-    let data = data.split_once(',').map_or(data, |(_, b)| b);
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| bad("file.open", e.to_string()))?;
-    let (loaded, rest, retryable) =
-        load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
-    let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
-    let summary = import_summary(&loaded.doc);
-    let ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
-    let mut out = push_tab(s, ds, activate);
-    out["summary"] = summary;
-    out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
-    if retryable {
-        out["retryWithHigherFigLimits"] = json!(true);
-    }
-    Ok(out)
+    // Decoded already (on a worker) when the app asked for it ahead; else here.
+    let opened = match s.take_preloaded(&name, true) {
+        Some(done) => done?,
+        None => LoadJob { path: name, variables, higher: boolean(p, "higherFigLimits").unwrap_or(false), roots: None, data: Some(data) }.decode()?,
+    };
+    Ok(finish_open(s, opened, activate))
 }
 
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {

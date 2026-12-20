@@ -188,6 +188,10 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
             ui.set_width(280.0);
             let r = ui.add(egui::TextEdit::singleline(&mut f.find).hint_text(tr("Find")).desired_width(260.0));
             crate::widgets::select_all_on_focus(ui, &r, &f.find);
+            // Esc in Find clears the query, which also removes the canvas highlight.
+            if r.has_focus() && !f.find.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                f.find.clear();
+            }
             find = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let r = ui.add(egui::TextEdit::singleline(&mut f.replace).hint_text(tr("Replace with")).desired_width(260.0));
             crate::widgets::select_all_on_focus(ui, &r, &f.replace);

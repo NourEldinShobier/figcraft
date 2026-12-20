@@ -419,7 +419,17 @@ pub(crate) fn requests(app: &mut FigApp, ctx: &Context) {
             continue;
         }
         let res = if r.kind == "window.new" {
-            open(app, ctx, n("index").map(|i| i as usize), r.data.get("path").and_then(Value::as_str), None).map(|_| ())
+            let (index, path) = (n("index").map(|i| i as usize), r.data.get("path").and_then(Value::as_str));
+            // A file for the new window is read on a worker; the window opens when it is ready.
+            #[cfg(not(target_arch = "wasm32"))]
+            let path = match (index, path) {
+                (None, Some(p)) => crate::opening::start_new_window(app, ctx, p),
+                (_, p) => p,
+            };
+            if index.is_none() && path.is_none() && r.data.get("path").is_some() {
+                continue;
+            }
+            open(app, ctx, index, path, None).map(|_| ())
         } else {
             focus(app, ctx, n("id").unwrap_or(u64::MAX)).map(|_| ())
         };

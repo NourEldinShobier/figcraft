@@ -391,7 +391,7 @@ fn recents(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         }
     });
     if restore {
-        app.restore_last();
+        app.restore_last_in(&ui.ctx().clone());
     }
     if new_file || new_board {
         app.run(if new_board { "file.newBoard" } else { "file.new" }, json!({}));

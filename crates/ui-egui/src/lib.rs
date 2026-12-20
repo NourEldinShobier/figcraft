@@ -35,6 +35,7 @@ pub mod icons;
 pub mod live;
 pub mod menus;
 pub mod motion;
+pub mod node_link;
 pub mod notices;
 #[cfg(not(target_arch = "wasm32"))]
 mod opening;
@@ -88,6 +89,8 @@ mod eraser_bar_tests;
 mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
+#[cfg(test)]
+mod node_link_tests;
 #[cfg(test)]
 mod publish_withdraw_tests;
 #[cfg(test)]
@@ -235,6 +238,8 @@ mod layers_keys_tests;
 mod layers_rename_tests;
 #[cfg(test)]
 mod layers_wide_names_tests;
+#[cfg(test)]
+mod layout_grid_nested_tests;
 #[cfg(test)]
 mod layout_scroll_click_tests;
 #[cfg(test)]
@@ -678,6 +683,9 @@ pub struct UiState {
     /// The tab shown last. It is on screen while `present` has a value.
     pub present_active: Option<u64>,
     pub present_next: u64,
+    /// The field that had the keyboard when a presentation tab came to the front, and the file it
+    /// edits: it gets the keyboard back when that file does, so arrow steps carry on.
+    pub present_return: Option<(u64, egui::Id)>,
     /// The full-window presenter's options (how it sizes the prototype), kept between
     /// presentations.
     pub present_view: present::PresentView,
@@ -736,6 +744,8 @@ pub struct UiState {
     /// ([`pending_open::pending_opens`]), and the frames it has been drawn.
     pub pending_opens: Vec<pending_open::PendingOpen>,
     pub pending_open_frames: u8,
+    /// A layer link from outside waiting for the person's answer ([`node_link`]).
+    pub node_link: node_link::State,
     /// The latest successful file import's summary and compatibility notes.
     pub import_report: Option<import_report::Report>,
     pub(crate) fig_import_retries: std::collections::VecDeque<import_report::FigRetry>,
@@ -929,6 +939,7 @@ impl Default for UiState {
             presents: Vec::new(),
             present_active: None,
             present_next: 1,
+            present_return: None,
             present_view: present::PresentView::default(),
             preview: None,
             view_only: None,
@@ -956,6 +967,7 @@ impl Default for UiState {
             last_error: None,
             pending_opens: Vec::new(),
             pending_open_frames: 0,
+            node_link: Default::default(),
             import_report: None,
             fig_import_retries: Default::default(),
             font_checks: Vec::new(),

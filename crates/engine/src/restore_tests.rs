@@ -426,3 +426,15 @@ fn a_branch_tab_comes_back_after_a_restart() {
     assert_eq!(names(&s), ["A"]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_files_a_restore_reads_are_listed_once_without_taking_the_offer() {
+    let mut s = Session::empty();
+    let tab = |p: &str| json!({"path": p});
+    let session = json!({"windows": [{"tabs": [tab("a.figcraft"), tab("b.figcraft")]}, {"tabs": [tab("a.figcraft")]}]});
+    assert_eq!(s.restore_paths(&json!({"session": session})).unwrap(), ["a.figcraft", "b.figcraft"]);
+    assert!(s.restore_paths(&json!({"session": 3})).is_err());
+    s.restore.last = Some(SavedSession::read(&session));
+    assert_eq!(s.restore_paths(&json!({})).unwrap().len(), 2);
+    assert!(s.restore.last.is_some(), "listing the files restores nothing");
+}

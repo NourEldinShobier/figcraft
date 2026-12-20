@@ -296,7 +296,10 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    the right, wrapped lines hanging from the right, the paragraph indent on the right, trailing
    spaces hanging outside the line (canvas, PNG, PDF and SVG). A behaviour suite from the public
    documentation (`crates/text/src/behaviour_tests.rs`, `crates/engine/src/text_behaviour_tests.rs`):
-   Auto / % / px line heights with the leading split above and below every line, letter spacing in
+   Auto / % / px line heights with the leading split above and below each line by its own font
+   (consecutive lines whose styles all set one px height, whatever their fonts and sizes, keep
+   their baselines that height apart, plus any paragraph or list spacing between them: each leans
+   from its centre as the first of the run does), letter spacing in
    % and px, paragraph spacing and indent (start-aligned text only), resizing and truncation,
    decorations from the font's metrics; CJK line breaking (between ideographs, kana and Hangul, no
    break inside Latin words, kinsoku to JIS X 4051 for closing and opening punctuation, small kana
@@ -466,7 +469,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    Shift+0/1/2 from any layout, Cmd/Ctrl+0, hold Z for the zoom tool (Alt zooms out, drag an area),
    two quick digits for an exact opacity, boolean keys (Alt+Shift+U/S/I/E), remove fill/stroke
    (Alt+/, Shift+/), outlines on Shift+Cmd+O, pixel grid on Shift+' (and Cmd+'), Shift+E / Shift+D and the other panel keys, Ctrl+Tab between files, Shift+B (and B) for the paint bucket in vector edit mode; the Keyboard
-   shortcuts panel docks at the bottom with a tab per group and search, keycaps per platform.
+   shortcuts panel opens at the bottom, can be dragged anywhere in the window, with a tab per group and search, keycaps per platform.
    A shortcut parity suite (`shortcut_parity_tests.rs`) checks every documented shortcut on both
    platforms (129 rows: 128 bound, including moving the rotation origin with Alt+R and placing an
    object with Enter from the toolbar; 1 moved off a documented conflict) and pins the 58 undocumented

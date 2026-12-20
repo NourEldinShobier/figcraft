@@ -405,6 +405,12 @@ pub fn paste_page(s: &mut Session, name: Option<String>) -> Result<NodeId> {
         *f = flows.into_iter().filter_map(|fl| map.get(&fl.start).map(|new| figcraft_doc::proto::Flow { start: *new, ..fl })).collect();
         *pr = prototype;
     }
+    // A variable the page's background follows goes along when this file has it (the same id); else
+    // the colour stays unbound, as for pasted layers.
+    if let Some(vid) = pc.node.bound.get("background").filter(|v| doc.variables.get_by_id(v).is_some()).cloned() {
+        doc.get_mut(np)?.bound.insert("background".into(), vid);
+        crate::cmd::styles::apply_bindings_to(doc, Some(&std::iter::once(np).collect()));
+    }
     if let Some(at) = current.and_then(|c| doc.pages.iter().position(|x| *x == c)) {
         doc.pages.retain(|x| *x != np);
         doc.pages.insert(at + 1, np);

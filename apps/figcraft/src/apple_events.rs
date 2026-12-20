@@ -13,7 +13,6 @@ use std::path::PathBuf;
 
 use figcraft_ui_egui::FigApp;
 use fmv_macos_events::{Event, Inbox, Registration};
-use serde_json::json;
 
 /// Keeps the Apple-event handlers registered; hold it until the event loop returns.
 pub struct AppleEvents {
@@ -47,11 +46,10 @@ pub fn poll(inbox: &Inbox, fig: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// Open `paths` as File › Open does; a file that fails shows its error and the others still open.
+/// Open `paths` as File › Open does, in the background; a file that fails shows its error and the
+/// others still open.
 pub fn open_documents(fig: &mut FigApp, paths: Vec<PathBuf>) {
     for p in paths {
-        if fig.run_user("file.open", json!({"path": p.to_string_lossy()})).is_some() {
-            fig.ui.home = false;
-        }
+        figcraft_ui_egui::pending_open::open_in_background(fig, &p.to_string_lossy());
     }
 }

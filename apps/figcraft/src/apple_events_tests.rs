@@ -22,6 +22,15 @@ fn documents_from_finder_open_and_leave_the_home_screen() {
     app.ui.home = true;
     // A file that can't be read is reported and doesn't keep the others from opening.
     open_documents(&mut app, vec![dir.join("Missing.figcraft"), file.clone()]);
+    // They open in the background: frames until they are in.
+    let ctx = egui::Context::default();
+    for _ in 0..400 {
+        ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+        if !app.is_opening() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let paths: Vec<_> = app.session.docs.iter().map(|d| d.path.clone().map(PathBuf::from)).collect();
     assert_eq!(paths, [Some(file)]);
     assert!(!app.ui.home, "the opened document shows");

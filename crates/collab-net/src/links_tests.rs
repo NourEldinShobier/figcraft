@@ -88,3 +88,16 @@ fn cargo_builds_are_not_installed() {
     // The test binary itself runs from a Cargo build directory.
     assert!(!installed_build(&std::env::current_exe().unwrap()));
 }
+
+#[test]
+fn only_an_absent_or_stale_registration_can_be_claimed() {
+    let live = std::env::current_exe().unwrap();
+    let held_by = |path: PathBuf| {
+        let mut other = UrlScheme::new(Fake::default(), path, true);
+        other.set(true).unwrap();
+        UrlScheme::new(Fake { values: other.registry().values.clone(), deny: false }, exe(r"C:\Apps\figcraft.exe"), true)
+    };
+    assert!(UrlScheme::new(Fake::default(), exe(r"C:\Apps\figcraft.exe"), true).claimable(), "absent");
+    assert!(held_by(exe(r"C:\Gone\figcraft.exe")).claimable(), "points to a missing exe");
+    assert!(!held_by(live).claimable(), "another copy that exists keeps it");
+}
