@@ -182,6 +182,8 @@ mod field_tests;
 #[cfg(test)]
 mod field_wheel_tests;
 #[cfg(test)]
+mod find_results_tests;
+#[cfg(test)]
 mod font_menu_regrow_tests;
 #[cfg(test)]
 mod frame_label_tests;
@@ -781,7 +783,8 @@ pub struct UiState {
     /// The Design panel's Export section shows its preview.
     pub export_thumb: bool,
     pub zoom_menu: bool,
-    pub find: Option<(String, String)>,
+    /// The Find and replace window, while open.
+    pub find: Option<dialogs::FindUi>,
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,

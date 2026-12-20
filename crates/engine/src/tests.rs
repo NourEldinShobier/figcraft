@@ -704,6 +704,59 @@ fn find_replace_matches_and_replaces_case_insensitively() {
 }
 
 #[test]
+fn find_replace_lists_results_and_replaces_only_the_picked_ones_in_one_undo_step() {
+    let mut s = sess();
+    let ids: Vec<NodeId> =
+        (0..5).map(|k| id(&s.execute("text.create", &json!({"text": format!("cat {k}"), "x": 0, "y": k * 40})).unwrap())).collect();
+    let chars = |s: &Session, i: NodeId| s.doc().unwrap().node(i).unwrap().kind.text().unwrap().characters.clone();
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "select": false})).unwrap();
+    let results = r["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert!(results.iter().all(|e| e["field"] == "text" && e["text"].as_str().unwrap().contains("cat") && e["pageName"].is_string()));
+    let picked = [ids[1], ids[3]];
+    s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog", "picked": picked})).unwrap();
+    for (k, i) in ids.iter().enumerate() {
+        assert_eq!(chars(&s, *i).starts_with("dog"), picked.contains(i), "result {k}");
+    }
+    assert_eq!(s.ds().unwrap().selection, picked, "the replaced results are selected");
+    s.undo().unwrap();
+    assert!(ids.iter().all(|i| chars(&s, *i).starts_with("cat")), "one undo restores both");
+}
+
+#[test]
+fn find_results_say_where_the_match_is_in_their_excerpt() {
+    let mut s = sess();
+    let long = format!("{} Cat {}", "word ".repeat(30), "more ".repeat(30));
+    s.execute("text.create", &json!({"text": long, "x": 0, "y": 0})).unwrap();
+    let r = s.execute("edit.findReplace", &json!({"find": "cat"})).unwrap();
+    let e = &r["results"][0];
+    let text: Vec<char> = e["text"].as_str().unwrap().chars().collect();
+    assert!(text.len() < long.chars().count(), "the excerpt is shorter than the text");
+    let at = e["at"].as_u64().unwrap() as usize;
+    assert_eq!(text[at..at + 3].iter().collect::<String>(), "Cat");
+}
+
+#[test]
+fn find_without_replace_is_no_undo_step() {
+    let mut s = sess();
+    let t = id(&s.execute("text.create", &json!({"text": "cat", "x": 0, "y": 0})).unwrap());
+    s.execute("edit.findReplace", &json!({"find": "cat", "layerNames": true})).unwrap();
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().node(t).is_none(), "undo takes back the new layer, not the search");
+}
+
+#[test]
+fn find_replace_refuses_picked_ids_that_are_not_results() {
+    let mut s = sess();
+    let t = id(&s.execute("text.create", &json!({"text": "cat", "x": 0, "y": 0})).unwrap());
+    let other = id(&s.execute("text.create", &json!({"text": "dog", "x": 0, "y": 40})).unwrap());
+    for picked in [json!([t, other]), json!([999_999]), json!("x")] {
+        assert!(s.execute("edit.findReplace", &json!({"find": "cat", "replace": "cow", "picked": picked})).is_err(), "{picked}");
+        assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "cat", "{picked} changes nothing");
+    }
+}
+
+#[test]
 fn find_replace_changing_only_the_case_replaces_every_occurrence() {
     let mut s = sess();
     let t = id(&s.execute("text.create", &json!({"text": "figcraft and FIGCRAFT, figcraft", "x": 0, "y": 0})).unwrap());
@@ -711,6 +764,46 @@ fn find_replace_changing_only_the_case_replaces_every_occurrence() {
     s.execute("edit.findReplace", &json!({"find": "figcraft", "replace": "FigCraft", "layerNames": true})).unwrap();
     assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "FigCraft and FigCraft, FigCraft");
     assert_eq!(s.doc().unwrap().node(f).unwrap().name, "FigCraft / FigCraft");
+}
+
+#[test]
+fn find_replace_reaches_every_page_in_one_undo_step() {
+    let mut s = sess();
+    let chars = |s: &Session, i| s.doc().unwrap().node(i).unwrap().kind.text().unwrap().characters.clone();
+    let a = id(&s.execute("text.create", &json!({"text": "cat", "x": 0, "y": 0})).unwrap());
+    s.execute("page.add", &json!({"name": "Two"})).unwrap();
+    let b = id(&s.execute("text.create", &json!({"text": "a cat", "x": 0, "y": 0})).unwrap());
+    s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
+    assert_eq!((chars(&s, a), chars(&s, b)), ("cat".into(), "a dog".into()), "the current page only by default");
+    s.undo().unwrap();
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog", "scope": "all"})).unwrap();
+    assert_eq!(r["matches"], json!([a, b]));
+    assert_eq!((chars(&s, a), chars(&s, b)), ("dog".into(), "a dog".into()));
+    assert_eq!(s.ds().unwrap().selection, vec![b], "only the shown page's matches are selected");
+    s.undo().unwrap();
+    assert_eq!((chars(&s, a), chars(&s, b)), ("cat".into(), "a cat".into()));
+}
+
+#[test]
+fn find_replace_type_filter_limits_matches() {
+    let mut s = sess();
+    let t = id(&s.execute("text.create", &json!({"text": "Card", "x": 0, "y": 0})).unwrap());
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 80, "width": 50, "height": 50, "name": "Card"})).unwrap());
+    let find = |s: &mut Session, ty: &str| {
+        s.execute("edit.findReplace", &json!({"find": "card", "layerNames": true, "type": ty})).unwrap()["matches"].clone()
+    };
+    assert_eq!(find(&mut s, ""), json!([t, f]));
+    assert_eq!(find(&mut s, "frame"), json!([f]));
+    assert_eq!(find(&mut s, "text"), json!([t]));
+    assert_eq!(find(&mut s, "instance"), json!([]));
+    let bad = [json!({"type": "bogus"}), json!({"scope": "bogus"}), json!({"type": ["frame"]}), json!({"type": {}}), json!({"scope": ["all"]})];
+    for extra in bad {
+        let mut p = json!({"find": "card", "replace": "x", "layerNames": true});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(s.execute("edit.findReplace", &p).is_err(), "{extra} is refused");
+        assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "Card", "{extra} changes nothing");
+        assert_eq!(s.doc().unwrap().node(f).unwrap().name, "Card", "{extra} changes nothing");
+    }
 }
 
 /// Damaged and too-old `.sketch` data sent to the file commands (which the junk sweep skips) fail
