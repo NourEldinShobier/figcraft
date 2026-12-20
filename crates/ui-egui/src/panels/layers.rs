@@ -577,6 +577,16 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                     }
                     ui.close();
                 }
+                if !divider && ui.button(tr("Copy page")).clicked() {
+                    app.run("page.copy", json!({"id": id}));
+                    ui.close();
+                }
+                if ui.button(tr("Paste page")).clicked() {
+                    if !crate::menus::dev_mode_refuses(app, "page.paste") {
+                        app.run("page.paste", json!({}));
+                    }
+                    ui.close();
+                }
                 // Copy link to page (#2379); a divider can't be linked.
                 if !divider && ui.button(tr("Copy link to page")).clicked() {
                     crate::menus::copy_link(app, id);
@@ -1054,7 +1064,8 @@ fn set_expanded_deep(doc: &Document, id: NodeId, open: bool, expanded: &mut BTre
 /// The search row under the Pages or Layers header: a live filter `text`, taking the keyboard when
 /// `focus` (just opened). Escape in it clears it and closes the row (`open`), and goes no further
 /// (the canvas keeps its selection).
-fn search_field(ui: &mut Ui, w: f32, id: Id, hint: &str, text: &mut String, open: &mut bool, focus: bool) {
+/// Returns whether Enter was pressed in the field.
+fn search_field(ui: &mut Ui, w: f32, id: Id, hint: &str, text: &mut String, open: &mut bool, focus: bool) -> bool {
     let (fr, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
     let field = Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 2.0), pos2(fr.max.x - 12.0, fr.max.y - 6.0));
     let r = crate::widgets::search_box(ui, field, id, text, hint);
@@ -1066,6 +1077,7 @@ fn search_field(ui: &mut Ui, w: f32, id: Id, hint: &str, text: &mut String, open
         *open = false;
         text.clear();
     }
+    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 /// Dragging near the list's top or bottom edge scrolls it, faster closer to the edge.
@@ -1408,6 +1420,25 @@ fn paint_row_bg(ui: &Ui, t: &Tokens, rr: Rect, state: [bool; 3], hovered: bool) 
 
 /// Draw the layer tree with search, cached rows, reveal-selection expansion and scrolling,
 /// rename/Tab navigation, selection and drag/drop, sweep toggles and Dev Mode restrictions.
+/// Enter in the layer search: a pasted layer link goes to that layer; otherwise Enter / Shift+Enter
+/// step through the matches (every page) and bring each into view.
+fn layer_search_enter(app: &mut FigApp, ui: &mut Ui, search_id: Id) {
+    let back = ui.input(|i| i.modifiers.shift);
+    // Enter ends the edit: take the focus back so the next Enter steps on.
+    if app.ui.layer_search {
+        ui.memory_mut(|m| m.request_focus(search_id));
+    }
+    let text = app.ui.layer_filter.trim().to_string();
+    if crate::menus::open_node_link(app, &text, false) {
+        app.ui.layer_filter.clear();
+    } else if !text.is_empty()
+        && let Some(v) = app.run("edit.findStep", serde_json::json!({"find": text, "dir": if back { "prev" } else { "next" }}))
+        && let Some(i) = v["index"].as_u64()
+    {
+        app.toast(format!("{} / {}", i + 1, v["matches"].as_u64().unwrap_or(0)));
+    }
+}
+
 fn layers(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     // Dev Mode only inspects: rows select and expand, but don't rename, reorder, hide or lock.
@@ -1433,7 +1464,10 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         app.ui.layer_filter.clear();
     }
     if app.ui.layer_search {
-        search_field(ui, w, search_id, tr("Find layers"), &mut app.ui.layer_filter, &mut app.ui.layer_search, sresp.clicked());
+        let enter = search_field(ui, w, search_id, tr("Find layers"), &mut app.ui.layer_filter, &mut app.ui.layer_search, sresp.clicked());
+        if enter {
+            layer_search_enter(app, ui, search_id);
+        }
     }
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();

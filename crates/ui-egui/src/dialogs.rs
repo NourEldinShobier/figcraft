@@ -398,6 +398,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if let Some((mut find, mut replace)) = app.ui.find.clone() {
         let mut open = true;
         let mut action = None;
+        let mut all = false;
         egui::Window::new(tr("Find and replace"))
             .id(egui::Id::unique("Find and replace"))
             .open(&mut open)
@@ -413,6 +414,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     if ui.button(tr("Find")).clicked() {
                         action = Some(false);
                     }
+                    if ui.button(tr("Select all")).clicked() {
+                        (action, all) = (Some(false), true);
+                    }
                     if ui.button(tr("Replace all")).clicked() {
                         action = Some(true);
                     }
@@ -421,14 +425,25 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         if let Some(rep) = action
             && !find.is_empty()
         {
-            let r = if rep {
-                app.run("edit.findReplace", json!({"find": find, "replace": replace, "layerNames": false}))
-            } else {
-                app.run("edit.findReplace", json!({"find": find, "layerNames": true}))
-            };
-            if let Some(v) = r {
-                let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
-                app.toast(trn("{n} matches", n, &[]));
+            if rep {
+                if let Some(v) = app.run("edit.findReplace", json!({"find": find, "replace": replace, "layerNames": false})) {
+                    let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
+                    app.toast(trn("{n} matches", n, &[]));
+                }
+            } else if all {
+                // Every layer on this page whose name holds the text, selected together.
+                if let Some(v) = app.run("edit.findReplace", json!({"find": find, "layerNames": true})) {
+                    let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
+                    app.toast(trn("{n} matches", n, &[]));
+                }
+            } else if let Some(v) = app.run("edit.findStep", json!({"find": find})) {
+                // Each press steps to the next match (every page) and brings it into view.
+                let n = v["matches"].as_u64().unwrap_or(0) as usize;
+                if n > 0 {
+                    app.toast(format!("{} / {}", v["index"].as_u64().unwrap_or(0) + 1, n));
+                } else {
+                    app.toast(trn("{n} matches", 0, &[]));
+                }
             }
         }
         app.ui.find = if open { Some((find, replace)) } else { None };

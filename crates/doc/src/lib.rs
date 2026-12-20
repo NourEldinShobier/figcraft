@@ -92,6 +92,53 @@ impl NodeId {
     pub fn link(self) -> String {
         format!("{}{}", Self::LINK_PREFIX, self.0)
     }
+
+    /// `s` without a leading layer-link prefix (any letter case: the OS may hand over `FigCraft://`).
+    pub fn strip_link_prefix(s: &str) -> Option<&str> {
+        let n = Self::LINK_PREFIX.len();
+        s.get(..n).filter(|p| p.eq_ignore_ascii_case(Self::LINK_PREFIX)).and_then(|_| s.get(n..))
+    }
+
+    /// [`link`](Self::link) that also names the file (`?file=<percent-encoded path>`), so opening it
+    /// outside the app finds the right document.
+    pub fn link_in_file(self, path: &str) -> String {
+        let mut out = self.link();
+        out.push_str("?file=");
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~/:".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// The layer and the file a link names (`figcraft://node/12?file=...`); a bare id, `0:12` or an
+    /// old link without a file parse too (file `None`). Not a layer link: `None`.
+    pub fn parse_link(s: &str) -> Option<(NodeId, Option<String>)> {
+        let t = s.trim();
+        let id = t.parse::<NodeId>().ok()?;
+        let file = t.split_once('?').and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("file=")));
+        let file = file.and_then(percent_decode).filter(|f| !f.is_empty());
+        Some((id, file))
+    }
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 impl std::fmt::Display for NodeId {
@@ -105,7 +152,9 @@ impl std::str::FromStr for NodeId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Accept "12", the "0:12" form other tools write and a layer's link ("figcraft://node/12").
         let t = s.trim();
-        let t = t.strip_prefix(Self::LINK_PREFIX).unwrap_or(t);
+        let t = Self::strip_link_prefix(t).unwrap_or(t);
+        // A link may carry `?file=...` (ignored here: see `parse_link`).
+        let t = t.split('?').next().unwrap_or(t);
         let t = t.rsplit(':').next().unwrap_or(t);
         if t.starts_with('+') {
             // `u64::parse` accepts a leading '+'; ids are digits only.
@@ -1476,6 +1525,8 @@ mod handoff_tests;
 mod ids_tests;
 #[cfg(test)]
 mod image_data_tests;
+#[cfg(test)]
+mod node_link_tests;
 #[cfg(test)]
 mod print_tests;
 #[cfg(test)]

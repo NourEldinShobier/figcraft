@@ -27,12 +27,12 @@ mod nudge_rotated_parent_tests;
 #[cfg(test)]
 mod vector_clipboard_tests;
 
-pub(crate) use clipboard::apply_copied_props;
 pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_buffer, design_clipboard_file, paste_into};
+pub(crate) use clipboard::{apply_copied_props, copy_page, paste_page};
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};
 use props::{
-    batch_rename, effect_add, effect_copy, effect_paste, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill, reparent,
-    replace_color, set, stroke_brush, width_profile,
+    batch_rename, effect_add, effect_copy, effect_paste, find_replace, find_step, paint_copy, paint_list, paint_paste, paint_set, pattern_fill,
+    reparent, replace_color, set, stroke_brush, width_profile,
 };
 pub use select::opacity_from_digits;
 use select::{
@@ -323,6 +323,13 @@ pub fn specs() -> Vec<CommandSpec> {
             find_replace
         ),
         spec!(
+            "edit.findStep",
+            "Find next layer",
+            "{find, dir? (next|prev, default next), text? (bool, default true: also match text content)}  steps through the layers (every page, document order) whose name or text holds `find`, starting after the selected match: selects it, switches to its page and brings it into view, wrapping round at the ends → {matches: N, index, id}",
+            false,
+            find_step
+        ),
+        spec!(
             "edit.replaceColor",
             "Replace colour",
             "{from, to | variable, scope? (selection|page|file; default page; selection takes ids or the selection), fills? (bool, default true), strokes? (bool, default true), effects? (bool, default true: shadows), styles? (bool, default true for scope file, else false: colour and effect styles holding the colour are recoloured and re-applied to their layers; not with `variable`), tolerance? (0-1 per-channel distance; default 0: exact match)}  `to` is a colour like \"#RRGGBB\" or \"#RRGGBBAA\"; `variable` (id or name of a colour variable) binds the paints and shadows to it instead. Recolours every visible solid fill and stroke and every drop or inner shadow equal to `from`, keeping its opacity and blend (an alpha in `to` sets the opacity; a shadow keeps its own alpha unless `to` has one); gradients, images and paints bound to a colour variable are left alone. Use `dryRun` to see which layers change → {changed: [ids], paints: N, effects: N, styles: [ids of the styles recoloured], skippedBound: [ids of layers with a matching variable-bound paint]}",
@@ -347,6 +354,66 @@ pub fn specs() -> Vec<CommandSpec> {
                     "shapes"
                 };
                 Ok(json!({"for": kind, "properties": v}))
+            }
+        ),
+        spec!(
+            "node.open",
+            "Open layer link",
+            "{link | id, file?, view? (fit: zoom to the layer, default; center; keep), external? (bool: the link came from outside the app, so only a file that is already open is switched to)}  go to a layer from its link (`figcraft://node/12`, as Copy link to selection copies it, or a bare id): opens `file` when the link names one that is not open yet, switches to the layer's page, selects it and brings it into view. A page's link goes to that page",
+            false,
+            |s, p| {
+                let text = string(p, "link").or_else(|| string(p, "id")).or_else(|| get(p, "id").map(Value::to_string));
+                let (target, file) = match text.as_deref().and_then(NodeId::parse_link) {
+                    Some(x) => x,
+                    None => return Err(bad("node.open", "`link` must be a layer link (figcraft://node/<id>) or an id")),
+                };
+                let file = string(p, "file").or(file);
+                let how = string(p, "view").unwrap_or_else(|| "fit".into());
+                if !matches!(how.as_str(), "fit" | "center" | "keep") {
+                    return Err(bad("node.open", "`view` must be fit, center or keep"));
+                }
+                let before = s.ds().ok().map(|d| d.uid);
+                if let Some(f) = file {
+                    // A link may come from a web page: only a local .figcraft path is read, never a UNC share.
+                    let local = !f.starts_with("\\\\") && !f.starts_with("//") && f.to_ascii_lowercase().ends_with(".figcraft");
+                    if !local {
+                        return Err(bad("node.open", "`file` must be a local .figcraft path"));
+                    }
+                    let open = s.docs.iter().any(|d| d.path.as_deref().is_some_and(|t| super::file::same_open_file(t, &f)));
+                    if boolean(p, "external").unwrap_or(false) && !open {
+                        return Err(bad("node.open", format!("{f} is not open: open it first, then use the link")));
+                    }
+                    // Opens it, or switches to the tab that has it (an unsaved file has no path to name).
+                    super::file::open(s, &json!({"path": f}))?;
+                }
+                // A link into a file the layer isn't in leaves the person on the tab they were on.
+                let back = |s: &mut Session| {
+                    if let Some(i) = before.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
+                        s.active = i;
+                    }
+                };
+                if !s.doc()?.contains(target) {
+                    back(s);
+                    return Err(EngineError::NoNode(target));
+                }
+                let doc = s.doc()?;
+                let is_page = doc.pages.contains(&target);
+                let bounds = doc.world_bounds(target);
+                if is_page {
+                    let ds = s.ds_mut()?;
+                    ds.open_page(target);
+                    ds.selection.clear();
+                    return Ok(json!({"page": target, "selection": s.selection()}));
+                }
+                select_and_page(s, vec![target])?;
+                let ds = s.ds_mut()?;
+                match (how.as_str(), bounds) {
+                    ("fit", Some(b)) => ds.view.fit(b, 1.0),
+                    ("center", Some(b)) => (ds.view.cx, ds.view.cy) = (b.center().x, b.center().y),
+                    _ => {}
+                }
+                let name = s.doc()?.node(target).map(|n| n.name.clone());
+                Ok(json!({"selection": s.selection(), "name": name}))
             }
         ),
         spec!("select.set", "Select", "{ids: [..]}  (replace the selection)", false, |s, p| {

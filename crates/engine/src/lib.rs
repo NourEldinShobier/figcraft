@@ -620,6 +620,8 @@ mod node_find_tests;
 #[cfg(test)]
 mod node_link_tests;
 #[cfg(test)]
+mod node_open_tests;
+#[cfg(test)]
 mod node_readback_tests;
 #[cfg(test)]
 mod node_set_refusals_tests;
@@ -641,6 +643,8 @@ mod page_background_variable_tests;
 mod page_clipboard_tests;
 #[cfg(test)]
 mod page_copy_navigation_tests;
+#[cfg(test)]
+mod page_copy_tests;
 #[cfg(test)]
 mod page_delete_neighbour_tests;
 #[cfg(test)]

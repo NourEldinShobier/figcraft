@@ -172,6 +172,21 @@ pub fn specs() -> Vec<CommandSpec> {
             s.ds_mut()?.page = np;
             Ok(json!({"id": np}))
         }),
+        spec!(
+            "page.copy",
+            "Copy page",
+            "{id?} (the page's layers and settings go on the clipboard; page.paste makes a page of them, also in another file)",
+            false,
+            |s, p| {
+                let id = page_target(s, "page.copy", p)?;
+                super::edit::copy_page(s, id)?;
+                ok()
+            }
+        ),
+        spec!("page.paste", "Paste page", "{name?} (a new page after the current one from the page copied with page.copy) → {id}", true, |s, p| {
+            let id = super::edit::paste_page(s, string(p, "name"))?;
+            Ok(json!({"id": id}))
+        }),
         spec!("page.move", "Move page", "{id?, index}", true, |s, p| {
             let k = req_index("page.move", p, "index")?;
             let id = page_target(s, "page.move", p)?;

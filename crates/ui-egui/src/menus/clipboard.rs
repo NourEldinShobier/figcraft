@@ -189,13 +189,15 @@ fn is_clipboard_marker(text: &str) -> bool {
 }
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
-/// thread, a prototype's link presents it, SVG imports (on a board too, even when tab-indented),
+/// thread, a layer's link selects it, a prototype's link presents it, SVG imports (on a board too, even when tab-indented),
 /// spreadsheet cells on a board make a table, a web address on a board makes a link card,
 /// anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
         app.run("comment.open", json!({"link": text.trim()}));
+    } else if crate::menus::open_node_link(app, text, false) {
+        // A layer's link: select it and bring it into view.
     } else if text.trim().starts_with(figcraft_engine::cmd::proto::PRESENT_LINK) {
         app.run("proto.present", json!({"link": text.trim()}));
     } else if dev_mode_refuses(app, "edit.paste") {

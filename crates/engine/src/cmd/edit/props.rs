@@ -30,6 +30,16 @@ fn find_ci(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
         .find(|&i| hay.get(i..i + needle.len()).is_some_and(|w| w.iter().zip(needle).all(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))))
 }
 
+/// Whether `hay` holds `needle_lc` (already lowercased) in any letter case. ASCII text is compared
+/// in place; anything else is lowercased first (the one allocation).
+fn has_ci(hay: &str, needle_lc: &str) -> bool {
+    if hay.is_ascii() && needle_lc.is_ascii() {
+        let n = needle_lc.as_bytes();
+        return hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle_lc)
+}
+
 pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let find = req_string("edit.findReplace", p, "find")?;
     if find.is_empty() {
@@ -87,6 +97,55 @@ pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
         s.set_selection(hits.clone());
     }
     Ok(json!({"matches": hits}))
+}
+
+/// `edit.findStep`: the next or previous layer (all pages) whose name or text holds `find`, counted
+/// from the current selection. Selects it, switches to its page and brings it into view.
+pub(super) fn find_step(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "edit.findStep";
+    let find = req_string(CMD, p, "find")?;
+    if find.is_empty() {
+        return Err(bad(CMD, "`find` is empty"));
+    }
+    let back = match string(p, "dir").as_deref() {
+        None | Some("next") => false,
+        Some("prev") => true,
+        Some(_) => return Err(bad(CMD, "`dir` must be next or prev")),
+    };
+    let text = boolean(p, "text").unwrap_or(true);
+    let needle = find.to_lowercase();
+    let doc = s.doc()?;
+    let mut hits = Vec::new();
+    for &page in doc.pages.iter().filter(|pg| !doc.is_divider(**pg)) {
+        for i in doc.subtree(page) {
+            let Some(n) = doc.node(i) else { continue };
+            if n.is_page() {
+                continue;
+            }
+            if has_ci(&n.name, &needle) || (text && matches!(&n.kind, NodeKind::Text(t) if has_ci(&t.characters, &needle))) {
+                hits.push(i);
+            }
+        }
+    }
+    let total = hits.len();
+    if total == 0 {
+        return Ok(json!({"matches": 0, "index": null}));
+    }
+    let sel = s.selection();
+    let at = sel.iter().find_map(|i| hits.iter().position(|h| h == i));
+    let index = match (at, back) {
+        (Some(a), false) => (a + 1) % total,
+        (Some(a), true) => (a + total - 1) % total,
+        (None, false) => 0,
+        (None, true) => total - 1,
+    };
+    let target = hits[index];
+    let bounds = s.doc()?.world_bounds(target);
+    super::select_and_page(s, vec![target])?;
+    if let Some(b) = bounds {
+        s.ds_mut()?.view.fit(b, 1.0);
+    }
+    Ok(json!({"matches": total, "index": index, "id": target}))
 }
 
 /// What `edit.replaceColor` writes: a colour, or a colour variable (its id) the paints get bound to.

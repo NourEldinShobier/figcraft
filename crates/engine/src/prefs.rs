@@ -279,9 +279,19 @@ pub struct DefaultProps {
     pub text: Option<Value>,
 }
 
+/// A copied page (`page.copy`): the page node (name, colour, guides, flows, prototype settings) and
+/// its timeline settings. Its layers are the clipboard's `nodes`.
+#[derive(Clone, Debug)]
+pub struct PageClip {
+    pub node: figcraft_doc::Node,
+    pub timeline: Option<figcraft_doc::anim::motion::TimelineSettings>,
+}
+
 /// Clipboard contents (internal; the UI mirrors to the system clipboard).
 #[derive(Clone, Debug, Default)]
 pub struct Clipboard {
+    /// Set when the layers are a whole page (`page.copy`); `page.paste` makes a page of them.
+    pub page: Option<PageClip>,
     /// Copied subtrees: (root, nodes) in z-order. Shared, so the snapshot every command takes to
     /// restore the clipboard after a failure is a pointer copy, not a copy of the layers.
     pub nodes: Arc<Vec<(NodeId, Vec<figcraft_doc::Node>)>>,

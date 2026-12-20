@@ -1388,6 +1388,10 @@ pub fn open_join(app: &mut FigApp, link: &str) {
 /// message or a document rather than something the person meant to act on, so the link is shown
 /// and confirmed rather than acted on.
 pub fn open_invite(app: &mut FigApp, link: &str) {
+    // A layer's link (from a browser or Explorer) goes to the layer, not to the Join dialog.
+    if crate::menus::open_node_link(app, link, true) {
+        return;
+    }
     open_join(app, link.trim());
 }
 

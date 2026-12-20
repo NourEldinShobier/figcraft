@@ -9,7 +9,7 @@ pub fn copy_to_clipboard(s: &mut Session, cmd: &str, ids: &[NodeId]) -> Result<(
     // Pages are not layers: they can't be pasted anywhere.
     let layers: Vec<NodeId> = ids.iter().copied().filter(|i| !ds.doc.node(*i).is_some_and(Node::is_page)).collect();
     if layers.is_empty() && !ids.is_empty() {
-        return Err(EngineError::Disabled(cmd.into(), "pages can't be copied; use page.duplicate".into()));
+        return Err(EngineError::Disabled(cmd.into(), "pages are copied with page.copy".into()));
     }
     let (nodes, images, bounds) = copied(&ds.doc, &layers);
     store_clipboard(s, cmd, nodes, images, bounds)
@@ -35,6 +35,7 @@ pub(super) fn store_clipboard(
         })
         .map(|(root, _)| *root)
         .collect();
+    s.clipboard.page = None;
     s.clipboard.nodes = std::sync::Arc::new(nodes);
     s.clipboard.images = std::sync::Arc::new(images);
     s.clipboard.bounds = bounds;
@@ -172,6 +173,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // No open file has id 0. So paste treats this copy as a copy from a different file.
     let layers_generation = s.clipboard.layers_generation.wrapping_add(1);
     s.clipboard = crate::Clipboard {
+        page: None,
         nodes: nodes.into(),
         images: images.into(),
         props,
@@ -282,6 +284,18 @@ pub fn paste_into(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>) -> Re
 /// main, into another set too, still makes an instance. With `mains_as_instances`, mains copied
 /// inside the layers also paste as instances of the originals, within the file they were copied in.
 fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_variants: bool, mains_as_instances: bool) -> Result<Vec<NodeId>> {
+    paste_layers_mapped(s, parent, at, as_variants, mains_as_instances, false).map(|(out, _)| out)
+}
+
+/// [`paste_layers`] and the copied-to-pasted id map. `clone_mains`: copied mains paste as new mains (a page copy), not as instances of the originals.
+fn paste_layers_mapped(
+    s: &mut Session,
+    parent: NodeId,
+    at: Option<(f64, f64)>,
+    as_variants: bool,
+    mains_as_instances: bool,
+    clone_mains: bool,
+) -> Result<(Vec<NodeId>, BTreeMap<NodeId, NodeId>)> {
     let clip = s.clipboard.clone();
     if clip.nodes.is_empty() {
         return Err(EngineError::Disabled("edit.paste".into(), "the clipboard is empty".into()));
@@ -305,7 +319,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     for (root, nodes) in clip.nodes.iter() {
         let copied_main = nodes.first().filter(|n| clip.copied_components.contains(root) && matches!(n.kind, NodeKind::Component { .. }));
         let main = match (copied_main, foreign) {
-            (Some(_), _) if copy_local => {
+            (Some(_), _) if copy_local && !clone_mains => {
                 (!into_set && doc.node(*root).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }))).then_some(*root)
             }
             (Some(_), Some(src)) => crate::library::published_main(doc, src, clip.source_path.as_deref(), *root)?,
@@ -355,7 +369,50 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
-    Ok(out)
+    Ok((out, all))
+}
+
+/// Copy a whole page: its layers go on the clipboard and the page's own settings ride along.
+pub fn copy_page(s: &mut Session, page: NodeId) -> Result<()> {
+    let doc = &s.ds()?.doc;
+    let node = doc.node(page).filter(|n| n.is_page()).cloned().ok_or_else(|| bad("page.copy", format!("{page} is not a page")))?;
+    let timeline = doc.timelines.get(&page).copied();
+    let (nodes, images, bounds) = copied(doc, &node.children);
+    store_clipboard(s, "page.copy", nodes, images, bounds)?;
+    s.clipboard.page = Some(crate::prefs::PageClip { node, timeline });
+    Ok(())
+}
+
+/// Paste the copied page as a new page after the current one (in this file or another), with its
+/// layers, colour, guides, flows (following the pasted frames), prototype settings and timeline.
+pub fn paste_page(s: &mut Session, name: Option<String>) -> Result<NodeId> {
+    let Some(pc) = s.clipboard.page.clone() else {
+        return Err(EngineError::Disabled("page.paste".into(), "no page is copied".into()));
+    };
+    let current = s.page().ok();
+    let doc = s.doc_mut()?;
+    let np = doc.add_page(&name.unwrap_or_else(|| pc.node.name.clone()));
+    let map = if s.clipboard.nodes.is_empty() { BTreeMap::new() } else { paste_layers_mapped(s, np, None, false, false, true)?.1 };
+    let doc = s.doc_mut()?;
+    if let Some(t) = pc.timeline {
+        doc.timelines.insert(np, t);
+    }
+    doc.get_mut(np)?.guides = pc.node.guides.clone();
+    if let NodeKind::Page { background, flows, prototype, .. } = pc.node.kind
+        && let NodeKind::Page { background: b, flows: f, prototype: pr, .. } = &mut doc.get_mut(np)?.kind
+    {
+        *b = background;
+        *f = flows.into_iter().filter_map(|fl| map.get(&fl.start).map(|new| figcraft_doc::proto::Flow { start: *new, ..fl })).collect();
+        *pr = prototype;
+    }
+    if let Some(at) = current.and_then(|c| doc.pages.iter().position(|x| *x == c)) {
+        doc.pages.retain(|x| *x != np);
+        doc.pages.insert(at + 1, np);
+    }
+    let ds = s.ds_mut()?;
+    ds.open_page(np);
+    ds.selection.clear();
+    Ok(np)
 }
 
 /// Pasted layers bound to variables this file doesn't have (copied from another file or app that

@@ -73,8 +73,29 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
 /// control-channel fence (`clipboard_set_text`): a synthetic gesture never replaces the user's
 /// clipboard.
 pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
-    app.clipboard_set_text(&id.link());
+    // A saved file's path rides along, so the link opens the right file from outside the app.
+    let link = match app.session.ds().ok().and_then(|d| d.path.clone()) {
+        Some(path) => id.link_in_file(&path),
+        None => id.link(),
+    };
+    app.clipboard_set_text(&link);
     app.toast(tr("Link copied"));
+}
+
+/// Go to the layer a `figcraft://node/` link names (`node.open`): true when `text` is such a link.
+/// `external`: the link was handed over by the OS (a browser, Explorer), so it never opens a file.
+pub(crate) fn open_node_link(app: &mut FigApp, text: &str, external: bool) -> bool {
+    let t = text.trim();
+    if figcraft_doc::NodeId::strip_link_prefix(t).is_none() {
+        return false;
+    }
+    // The layer's name is shown: ids are per file, so a link from another file lands on a wrong hit visibly.
+    if let Some(v) = app.run("node.open", json!({"link": t, "external": external}))
+        && let Some(name) = v["name"].as_str()
+    {
+        app.toast(name.to_string());
+    }
+    true
 }
 
 /// Run a menu, shortcut or palette action by id: actions that need the UI (dialogs, panels, the
