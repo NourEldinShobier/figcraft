@@ -505,6 +505,15 @@ fn refuse_dropping_images(input: &str, out: &str, images_left_out: usize) -> Cli
     Ok(())
 }
 
+fn refuse_dropping_versions(input: &str, out: &str, versions_left_out: usize) -> CliResult<()> {
+    if versions_left_out > 0 && figcraft_engine::file_access::same_file(input, out) {
+        return Err(CliError::Failed(format!(
+            "{out} wasn't written: {versions_left_out} of its versions weren't loaded, and writing over it would delete them. Write to another path; {input} keeps them."
+        )));
+    }
+    Ok(())
+}
+
 fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &figcraft_engine::DocState, out: &str) -> CliResult<()> {
     if let Some((input, images_left_out)) = input {
         refuse_dropping_images(input, out, images_left_out)?;
@@ -518,6 +527,7 @@ fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &fig
 pub fn convert(input: &str, out: &str, strict: bool, io: &mut Io) -> CliResult<i32> {
     let (loaded, _) = figcraft_engine::cmd::file::load_path(input, None).map_err(|e| CliError::Failed(format!("can't open {input}: {e}")))?;
     refuse_dropping_images(input, out, loaded.images_past_budget)?;
+    refuse_dropping_versions(input, out, loaded.versions_past_budget)?;
     if ext(input) == "penpot" {
         for note in &loaded.issues {
             errln!(io, "note: {note}");
@@ -740,14 +750,15 @@ pub fn run_script_with(script: &str, input: Option<&str>, out: Option<&str>, str
     let start = Instant::now();
     let text = read_script(script)?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
-    let (mut s, input_images_left_out) = match input {
+    let (mut s, input_images_left_out, input_versions_left_out) = match input {
         Some(path) => {
             let mut s = Session::empty();
             s.execute("file.open", &json!({"path": path})).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))?;
             let left_out = s.ds().map_err(|e| CliError::Failed(e.to_string()))?.images_lost_saving_to(path).unwrap_or(0);
-            (s, left_out)
+            let versions = s.ds().map_err(|e| CliError::Failed(e.to_string()))?.versions_lost_saving_to(path).unwrap_or(0);
+            (s, left_out, versions)
         }
-        None => (Session::new(), 0),
+        None => (Session::new(), 0, 0),
     };
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
     // (MCP, the control channel, plugins): `{"$step": n}` and `{"$ref": "name"}` resolve against the
@@ -833,6 +844,12 @@ pub fn run_script_with(script: &str, input: Option<&str>, out: Option<&str>, str
         } else {
             let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
             refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
+            if let Some(input) = input {
+                refuse_dropping_versions(input, out, input_versions_left_out)?;
+            }
+            if let Some(count) = ds.versions_lost_saving_to(out) {
+                refuse_dropping_versions(out, out, count)?;
+            }
             if ext(out) == "figcraft" {
                 // Through the engine, so the version history is kept.
                 write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;

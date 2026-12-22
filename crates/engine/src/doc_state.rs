@@ -126,6 +126,8 @@ pub struct DocState {
     /// [`cmd::edit::Duplicated`]; not saved).
     pub(crate) last_duplicate: Option<cmd::edit::Duplicated>,
     images_left_in_file: Option<(String, usize)>,
+    /// The file this tab was read from and how many of its versions weren't loaded.
+    versions_left_in_file: Option<(String, usize)>,
     /// The file on disk as this tab last read or wrote it: a save refuses to replace what another
     /// app (figcraft-cli, say) wrote to it since (#1330).
     pub(crate) on_disk: Option<library::Stamp>,
@@ -225,6 +227,7 @@ impl DocState {
             view_from_prefs: false,
             last_duplicate: None,
             images_left_in_file: None,
+            versions_left_in_file: None,
             on_disk: None,
             id_lists: Default::default(),
             fence: None,
@@ -246,6 +249,11 @@ impl DocState {
 
     pub fn with_images_left_in_file(mut self, path: &str, count: usize) -> Self {
         self.images_left_in_file = (count > 0).then(|| (path.to_string(), count));
+        self
+    }
+
+    pub fn with_versions_left_in_file(mut self, path: &str, count: usize) -> Self {
+        self.versions_left_in_file = (count > 0).then(|| (path.to_string(), count));
         self
     }
 
@@ -277,6 +285,10 @@ impl DocState {
             self.disk_conflict = self.path.as_deref().and_then(|p| library::stat(p).ok());
         }
         self.has_disk_conflict()
+    }
+
+    pub fn versions_lost_saving_to(&self, path: &str) -> Option<usize> {
+        self.versions_left_in_file.as_ref().filter(|(file, _)| file_access::same_file(file, path)).map(|(_, count)| *count)
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {

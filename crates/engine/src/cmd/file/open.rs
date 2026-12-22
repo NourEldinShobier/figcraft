@@ -201,10 +201,12 @@ impl LoadJob {
         });
         let summary = import_summary(&loaded.doc);
         let images_left_out = if native { loaded.images_past_budget } else { 0 };
+        let versions_left_out = if native { loaded.versions_past_budget } else { 0 };
         let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
             .with_versions(loaded.versions)
             .with_branches(loaded.branches)
-            .with_images_left_in_file(&path, images_left_out);
+            .with_images_left_in_file(&path, images_left_out)
+            .with_versions_left_in_file(&path, versions_left_out);
         ds.on_disk = on_disk.filter(|_| native);
         Ok(Opened { path, ds, summary, issues: loaded.issues, message, warnings, retryable, from_data: false })
     }
@@ -485,7 +487,10 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             failures.push((i, None));
             continue;
         }
-        let mut replacement = DocState::new(loaded.doc, Some(path.clone())).with_versions(loaded.versions).with_branches(loaded.branches);
+        let mut replacement = DocState::new(loaded.doc, Some(path.clone()))
+            .with_versions(loaded.versions)
+            .with_branches(loaded.branches)
+            .with_versions_left_in_file(path, loaded.versions_past_budget);
         replacement.uid = ds.uid;
         replacement.revision = ds.revision.wrapping_add(1);
         replacement.view = ds.view.clone();
@@ -551,7 +556,8 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
         *slot = DocState::new(loaded.doc, Some(path.clone()))
             .with_versions(loaded.versions)
             .with_branches(loaded.branches)
-            .with_images_left_in_file(&path, loaded.images_past_budget);
+            .with_images_left_in_file(&path, loaded.images_past_budget)
+            .with_versions_left_in_file(&path, loaded.versions_past_budget);
         slot.on_disk = on_disk;
         slot.view = view;
     }

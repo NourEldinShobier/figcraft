@@ -387,6 +387,10 @@ pub struct ConnectPublishArgs {
 /// Measure the hot paths on synthetic documents and print Markdown tables
 #[derive(Args)]
 pub struct PerfArgs {
+    /// Time opening this .figcraft file (read only) instead of measuring synthetic documents;
+    /// set FIGCRAFT_OPEN_TIMINGS=1 to split the load into phases
+    #[arg(long, value_name = "FILE")]
+    pub open: Option<String>,
     /// Document sizes in layers, each clamped to 10..=2,000,000
     #[arg(long, value_name = "N[,N...]", value_parser = whole_number, value_delimiter = ',', action = ArgAction::Set, default_value = "1000,10000")]
     pub layers: Vec<usize>,

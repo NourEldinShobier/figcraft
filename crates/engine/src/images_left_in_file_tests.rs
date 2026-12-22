@@ -68,6 +68,23 @@ fn a_file_without_images_left_out_saves_as_before() {
 }
 
 #[test]
+fn a_file_with_versions_left_out_is_not_saved_over() {
+    let (dir, path, mut s) = opened_with_images_left_in_file("versions");
+    let i = s.active;
+    let tab = s.docs.remove(i).with_images_left_in_file(&path, 0).with_versions_left_in_file(&path, 2);
+    s.docs.insert(i, tab);
+    let before = std::fs::read(&path).unwrap();
+    rect(&mut s, 20.0);
+    let err = s.execute("file.save", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("2 of its versions") && err.contains("another name"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let copy = dir.join("copy.figcraft").to_string_lossy().to_string();
+    s.execute("file.saveAs", &json!({"path": copy})).unwrap();
+    assert!(!s.ds().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_hard_link_to_the_file_is_not_saved_over() {
     let (dir, path, mut s) = opened_with_images_left_in_file("hard-link");
     let link = dir.join("link.figcraft");

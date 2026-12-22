@@ -452,7 +452,7 @@ figcraft-cli connect publish ../design/ui.figcraft --mappings figcraft.connect.j
 It takes the automation roots like the other file subcommands. See
 [dev-mode-parity.md](dev-mode-parity.md) for code connect itself.
 
-### `perf [--layers N[,N...]] [--instances N[,N...]]`
+### `perf [--layers N[,N...]] [--instances N[,N...]] [--open FILE]`
 
 Builds synthetic documents of each size (default `1000,10000` layers: screens with an auto layout
 header, a card group, button instances and a grid of shapes and text) and prints a Markdown table of
@@ -469,3 +469,5 @@ carry overrides at every level, in one file and as a library in another. It then
 table with the build time and edits of a deep main component (icon colour, glyph size, an added
 layer) and of the 72 button mains, where all copies follow. Zeros are dropped and counts above
 100,000 are capped to 100,000; `--instances 0` skips this table.
+
+`--open FILE` times opening a real `.figcraft` file (read only) instead: the load, the document state, load issues and the node count of each page. Set `FIGCRAFT_OPEN_TIMINGS=1` to split the load into phases.

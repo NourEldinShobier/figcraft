@@ -131,6 +131,9 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
             confined(&a.roots, || files::connect_publish(&a.file, &a.mappings, a.dry_run, io))
         }
         Command::Perf(a) => {
+            if let Some(file) = a.open {
+                return perf::open(std::path::Path::new(&file), io);
+            }
             let sizes: Vec<usize> = a.layers.into_iter().map(|n| n.clamp(10, 2_000_000)).collect();
             let instances: Vec<usize> = a.instances.into_iter().filter(|n| *n > 0).map(|n| n.min(100_000)).collect();
             perf::run(&sizes, &instances, !cli.no_system_fonts, io)

@@ -166,7 +166,7 @@ fn version_budget_counts_compressed_bytes() {
     let start = snap.len() as u64;
     let mut budget = start;
     let mut unpacked = Unpacked::new(MAX_UNPACKED);
-    let kept = read_versions(&mut z, raw.as_mut(), "versions", &std::collections::BTreeMap::new(), &mut issues, &mut budget, &mut unpacked);
+    let kept = read_versions(&mut z, raw.as_mut(), "versions", &std::collections::BTreeMap::new(), &mut issues, &mut budget, &mut unpacked, &mut 0);
     assert_eq!(kept.len(), 3, "{issues:?}");
     assert!(budget < start, "kept versions are charged to the budget");
     assert_eq!(kept[2].document().unwrap().name, "Snap");
@@ -187,7 +187,7 @@ fn a_version_is_admitted_by_the_bytes_it_keeps_in_ram() {
         let mut raw = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).ok();
         let mut issues = Vec::new();
         let mut unpacked = Unpacked::new(MAX_UNPACKED);
-        read_versions(&mut z, raw.as_mut(), "versions", &std::collections::BTreeMap::new(), &mut issues, budget, &mut unpacked)
+        read_versions(&mut z, raw.as_mut(), "versions", &std::collections::BTreeMap::new(), &mut issues, budget, &mut unpacked, &mut 0)
     };
     let member = craft_figcraft_format::Archive::open(&bytes, limits).unwrap().compressed_size("versions/a.json").unwrap();
     let mut budget = u64::MAX;

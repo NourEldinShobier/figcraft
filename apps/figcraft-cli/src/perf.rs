@@ -331,6 +331,29 @@ pub fn run(sizes: &[usize], instances: &[usize], system_fonts: bool, io: &mut Io
     Ok(0)
 }
 
+/// Time opening `path` (read only): the load, `DocState::new`, and what the file holds.
+pub fn open(path: &std::path::Path, io: &mut Io) -> CliResult<i32> {
+    let t = Instant::now();
+    let loaded = figcraft_format::load_file_with_versions(path).map_err(failed)?;
+    outln!(io, "open-phase load-total {:.3}", ms(t) / 1000.0);
+    let pages: Vec<(String, usize)> =
+        loaded.doc.pages.iter().filter_map(|p| loaded.doc.node(*p).map(|n| (n.name.clone(), loaded.doc.subtree(*p).len()))).collect();
+    for issue in &loaded.issues {
+        outln!(io, "issue: {issue}");
+    }
+    let versions = loaded.versions.len();
+    let branches = loaded.branches.len();
+    let t = Instant::now();
+    let state = figcraft_engine::DocState::new(loaded.doc, None);
+    outln!(io, "open-phase doc-state {:.3}", ms(t) / 1000.0);
+    outln!(io, "versions {versions}, branches {branches}, pages {}", pages.len());
+    for (name, nodes) in &pages {
+        outln!(io, "page {nodes} nodes: {name}");
+    }
+    drop(state);
+    Ok(0)
+}
+
 /// Print `table` as Markdown with one column per `heads`.
 fn print_table(io: &mut Io, table: &Table, heads: &[String]) {
     let w = table.rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(10);

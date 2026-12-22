@@ -68,10 +68,17 @@ use sha2::Digest;
 
 pub use craft_figcraft_format::{
     BRANCH_INDEX, BranchEntry as NativeBranchEntry, BranchIndex as NativeBranchIndex, BranchState as NativeBranchState, DOCUMENT_RATIO, EXTENSION,
-    FORMAT, FormatError, IMAGE_BUDGET, ImageBudget, MAX_BRANCHES, MAX_DOCUMENT, MAX_MEMBER, MAX_UNPACKED, MAX_VERSION_BYTES, MAX_VERSION_DESCRIPTION,
-    MAX_VERSION_INDEX, MAX_VERSION_NAME, MAX_VERSIONS, ReadBudget, VERSION, VersionEntry as NativeVersionEntry, VersionIndex as NativeVersionIndex,
-    clip, document_limit, is_valid_version_id,
+    FORMAT, FormatError, IMAGE_BUDGET, ImageBudget, MAX_BRANCHES, MAX_DOCUMENT, MAX_MEMBER, MAX_UNPACKED, MAX_VERSION_DESCRIPTION, MAX_VERSION_INDEX,
+    MAX_VERSION_NAME, MAX_VERSIONS, ReadBudget, VERSION, VersionEntry as NativeVersionEntry, VersionIndex as NativeVersionIndex, clip,
+    document_limit, is_valid_version_id,
 };
+/// Most compressed version snapshot bytes held in RAM: the file's own history together, and its
+/// branches' histories together. Snapshots aren't inflated at open, so they don't count against
+/// [`MAX_UNPACKED`]; each is held to [`MAX_MEMBER`] when it is used.
+#[cfg(target_pointer_width = "64")]
+pub const MAX_VERSION_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_VERSION_BYTES: u64 = 1024 * 1024 * 1024;
 #[cfg(test)]
 const JSON_LEVEL: i64 = 3;
 /// The export warning for colour calculations that resolve to nothing (an operand missing, or more
@@ -192,11 +199,14 @@ pub struct Loaded {
     pub versions: Vec<Version>,
     pub branches: Vec<Branch>,
     pub images_past_budget: usize,
+    /// Versions (the file's and its branches', and whole branches past the unpack total) left out to stay within a limit. They are still in
+    /// the file, and writing over it would delete them.
+    pub versions_past_budget: usize,
 }
 
 impl From<Document> for Loaded {
     fn from(doc: Document) -> Self {
-        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0 }
+        Self { doc, issues: Vec::new(), versions: Vec::new(), branches: Vec::new(), images_past_budget: 0, versions_past_budget: 0 }
     }
 }
 
@@ -653,8 +663,9 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         Err(e) => issues.push(format!("the published library was skipped: {e}")),
     }
     let mut budget = MAX_VERSION_BYTES;
-    let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut issues, &mut budget, &mut unpacked);
-    let branches = read_branches(z, raw, &images, &mut issues, &mut unpacked);
+    let mut versions_past_budget = 0;
+    let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut issues, &mut budget, &mut unpacked, &mut versions_past_budget);
+    let branches = read_branches(z, raw, &images, &mut issues, &mut unpacked, &mut versions_past_budget);
     // Images only the version history or branches use stay with them.
     let branch_images =
         branches.iter().flat_map(|b| b.base.images.keys().chain(b.head.images.keys()).chain(b.versions.iter().flat_map(|v| v.images().keys())));
@@ -666,7 +677,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, versions_past_budget })
 }
 
 /// The archive's `images/` members by hash, within `budget`, and the ones that couldn't be read
@@ -786,6 +797,7 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
     issues: &mut Vec<String>,
     budget: &mut u64,
     unpacked: &mut Unpacked,
+    left_out: &mut usize,
 ) -> Vec<Version> {
     let index_name = format!("{dir}/index.json");
     if !z.contains(&index_name) {
@@ -802,8 +814,10 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         }
     };
     let mut out: Vec<Version> = Vec::new();
-    for e in index.versions {
+    let total = index.versions.len();
+    for (n, e) in index.versions.into_iter().enumerate() {
         if out.len() >= MAX_VERSIONS {
+            *left_out += total - n;
             issues.push(format!("only the first {MAX_VERSIONS} versions were kept"));
             break;
         }
@@ -821,28 +835,26 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         let packed = z.compressed_size(&member_name).unwrap_or(0);
         if packed > *budget {
             issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
+            *left_out += 1;
             continue;
         }
         let declared = z.declared_size(&member_name).unwrap_or(0);
-        if declared <= MAX_MEMBER && unpacked.exceeds_remaining(z, &member_name) {
-            issues.push(format!("version `{id}` was skipped: {member_name}: {}", unpacked.exhausted_message()));
-            continue;
-        }
         let version_images: BTreeMap<String, ImageData> = e.images.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
         // Raw-copied from the source archive, so we neither inflate it nor re-deflate on save.
         let stored = match raw.as_deref_mut().and_then(|r| version_store::StoredVersion::from_raw_zip(r, &member_name, version_images.clone())) {
             Some(s) => {
                 if declared > MAX_MEMBER {
                     issues.push(format!("version `{id}` is too large to open: it stays in the file"));
-                } else {
-                    // A failed read is charged at its declared size: this counts the member
-                    // against the archive-wide total without inflating it.
-                    let _ = unpacked.read(&mut DeclaredOnly(declared), &member_name, MAX_MEMBER);
                 }
                 s
             }
             // No raw access to the member: inflating it is the only way to keep it.
             None => {
+                if declared <= MAX_MEMBER && unpacked.exceeds_remaining(z, &member_name) {
+                    issues.push(format!("version `{id}` was skipped: {member_name}: {}", unpacked.exhausted_message()));
+                    *left_out += 1;
+                    continue;
+                }
                 match unpacked.read(z, &member_name, MAX_MEMBER).and_then(|json| version_store::StoredVersion::from_json_bytes(&json, version_images))
                 {
                     Ok(s) => s,
@@ -858,6 +870,7 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
         let kept = stored.compressed_len();
         if kept > *budget {
             issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
+            *left_out += 1;
             continue;
         }
         *budget -= kept;
@@ -873,28 +886,6 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
     out
 }
 
-/// A member known only by its declared size, for charging [`Unpacked`].
-struct DeclaredOnly(u64);
-
-impl craft_figcraft_format::NativeArchive for DeclaredOnly {
-    fn contains(&self, _: &str) -> bool {
-        true
-    }
-    fn names(&self) -> Vec<String> {
-        Vec::new()
-    }
-    fn declared_size(&mut self, _: &str) -> Option<u64> {
-        Some(self.0)
-    }
-    fn compressed_size(&mut self, _: &str) -> Option<u64> {
-        None
-    }
-    fn read_member(&mut self, _: &str, _: u64) -> Result<Option<Vec<u8>>, craft_zip::Error> {
-        Ok(None)
-    }
-}
-
-/// The branches of an archive (none when it has no index), parsed. Damaged entries are skipped and
 /// reported in `issues`; nothing here fails the load.
 fn read_branches<R: std::io::Read + std::io::Seek>(
     z: &mut impl craft_figcraft_format::NativeArchive,
@@ -902,6 +893,7 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
     images: &BTreeMap<String, ImageData>,
     issues: &mut Vec<String>,
     unpacked: &mut Unpacked,
+    left_out: &mut usize,
 ) -> Vec<Branch> {
     if !z.contains(BRANCH_INDEX) {
         return Vec::new();
@@ -941,6 +933,10 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
             (Ok(b), Ok(h)) => (b, h),
             (Err(err), _) | (_, Err(err)) => {
                 issues.push(format!("branch `{id}` was skipped: {err}"));
+                // Skipped for the unpack total, not damage: saving over the file would delete it.
+                if ["base", "head"].iter().any(|part| unpacked.exceeds_remaining(z, &format!("branches/{id}/{part}.json"))) {
+                    *left_out += 1;
+                }
                 continue;
             }
         };
@@ -954,7 +950,7 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
                 NativeBranchState::Merged => BranchState::Merged,
                 NativeBranchState::Archived => BranchState::Archived,
             },
-            versions: read_versions(z, raw.as_deref_mut(), &format!("branches/{id}/versions"), images, issues, &mut budget, unpacked),
+            versions: read_versions(z, raw.as_deref_mut(), &format!("branches/{id}/versions"), images, issues, &mut budget, unpacked, left_out),
             base,
             head,
         });
@@ -1172,6 +1168,16 @@ fn verify_zip_member_bounded(
     Ok(total)
 }
 
+/// With `FIGCRAFT_OPEN_TIMINGS` set, writes each phase of opening a file and its seconds to
+/// stderr (`figcraft-cli perf --open` reports the totals).
+#[cfg(not(target_arch = "wasm32"))]
+fn open_phase(name: &str, since: &mut std::time::Instant) {
+    if std::env::var_os("FIGCRAFT_OPEN_TIMINGS").is_some() {
+        let _ = writeln!(std::io::stderr(), "open-phase {name} {:.3}", since.elapsed().as_secs_f64());
+    }
+    *since = std::time::Instant::now();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load_archive_lazy(
     path: &std::path::Path,
@@ -1186,8 +1192,11 @@ fn load_archive_lazy(
     let packed = z.compressed_size("document.json").unwrap_or(0);
     let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
+    let mut since = std::time::Instant::now();
     let text = String::from_utf8(unpacked.read(&mut z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    open_phase("inflate-document", &mut since);
     let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    open_phase("parse-document", &mut since);
     let index_dims = read_image_index_dims(&text);
 
     // Stream-verify each image member's ZIP integrity and actual unpacked size using one reusable
@@ -1232,6 +1241,8 @@ fn load_archive_lazy(
         }
     }
 
+    open_phase("verify-images", &mut since);
+
     // Read library, version history, and branches while the archive is still in `z`.
     let placeholder_keys: BTreeMap<String, ImageData> =
         member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
@@ -1243,11 +1254,14 @@ fn load_archive_lazy(
     let mut ver_budget = MAX_VERSION_BYTES;
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);
     let mut raw = if has_history { raw_file.and_then(|f| zip::ZipArchive::new(f).ok()) } else { None };
-    let mut versions = read_versions(&mut z, raw.as_mut(), "versions", &placeholder_keys, &mut issues, &mut ver_budget, &mut unpacked);
-    let mut branches = read_branches(&mut z, raw.as_mut(), &placeholder_keys, &mut issues, &mut unpacked);
+    let mut versions_past_budget = 0;
+    let mut versions =
+        read_versions(&mut z, raw.as_mut(), "versions", &placeholder_keys, &mut issues, &mut ver_budget, &mut unpacked, &mut versions_past_budget);
+    let mut branches = read_branches(&mut z, raw.as_mut(), &placeholder_keys, &mut issues, &mut unpacked, &mut versions_past_budget);
     // Drop the temporary raw-copy handle before handing `z.0` to ZipImageStore so Windows never
     // holds a second open handle to `path` across in-place renames.
     drop(raw);
+    open_phase("library-versions-branches", &mut since);
 
     // Hand the already-open ZipArchive<File> straight to ZipImageStore (zero double open, no TOCTOU).
     let store: Arc<dyn figcraft_doc::ImageLoader> = ZipImageStore::new(path.to_path_buf(), z.0, cache_bytes);
@@ -1302,7 +1316,7 @@ fn load_archive_lazy(
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
     restore_image_dimensions(&text, &mut doc.images)?;
-    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget, versions_past_budget })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

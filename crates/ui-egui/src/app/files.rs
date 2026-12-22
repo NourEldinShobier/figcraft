@@ -337,7 +337,7 @@ impl FigApp {
         let explicit = false;
         let due = |d: &&figcraft_engine::DocState| {
             !explicit
-                && d.path.as_deref().is_some_and(|p| d.images_lost_saving_to(p).is_none())
+                && d.path.as_deref().is_some_and(|p| d.images_lost_saving_to(p).is_none() && d.versions_lost_saving_to(p).is_none())
                 && d.branch_of.is_none()
                 && d.preview.is_none()
                 && !d.has_disk_conflict()

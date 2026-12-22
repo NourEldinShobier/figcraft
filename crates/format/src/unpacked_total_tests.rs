@@ -8,7 +8,7 @@ use std::io::Write;
 use figcraft_doc::Document;
 use sha2::Digest;
 
-use crate::{IMAGE_BUDGET, MAX_UNPACKED, load_limited, to_json};
+use crate::{IMAGE_BUDGET, MAX_UNPACKED, MAX_VERSIONS, load_bytes_with_versions, load_limited, save_bytes_with_versions, to_json};
 
 fn png(k: u8) -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([k, 7, 0, 255]));
@@ -67,28 +67,45 @@ fn what_passes_the_total_is_left_out_with_a_note() {
     assert_eq!(loaded.doc.images.len(), 1);
     assert_eq!(loaded.images_past_budget, 1, "kept in the file, so saving over it is refused");
     assert!(loaded.issues.iter().any(|i| i.contains("the file's contents together pass")), "{:?}", loaded.issues);
-    // Room for the document, the images and the index, not the snapshot: the version is skipped.
+    // Room for the document, the images and the index, not the snapshot: it isn't inflated at
+    // open, so the version still loads.
     let loaded = load_limited(&bytes, IMAGE_BUDGET, doc + a + b + index).unwrap();
     assert_eq!(loaded.doc.images.len(), 2);
-    assert!(loaded.versions.is_empty());
-    let note = loaded.issues.iter().find(|i| i.contains("version `v1` was skipped")).unwrap();
-    assert!(note.contains("the file's contents together pass"), "{note}");
+    assert_eq!(loaded.versions.len(), 1, "{:?}", loaded.issues);
+    assert_eq!(loaded.versions_past_budget, 0);
+}
+
+/// A document and a history of `n` snapshots of it, with the document's size and the index's.
+fn with_history(n: usize) -> (Vec<u8>, u64, u64) {
+    let doc = serde_json::to_vec(&to_json(&Document::new("Crafted")).unwrap()).unwrap();
+    let ids: Vec<String> = (0..n).map(|i| format!(r#"{{"id": "v{i}"}}"#)).collect();
+    let index = format!(r#"{{"versions": [{}]}}"#, ids.join(",")).into_bytes();
+    let sizes = (doc.len() as u64, index.len() as u64);
+    let mut members = vec![("document.json".to_string(), doc.clone()), ("versions/index.json".to_string(), index)];
+    members.extend((0..n).map(|i| (format!("versions/v{i}.json"), doc.clone())));
+    (zip_of(&members), sizes.0, sizes.1)
 }
 
 #[test]
-fn versions_not_inflated_on_open_still_count_against_the_total() {
-    let doc = serde_json::to_vec(&to_json(&Document::new("Crafted")).unwrap()).unwrap();
-    let index = br#"{"versions": [{"id": "a"}, {"id": "b"}]}"#.to_vec();
-    let total = (2 * doc.len() + index.len()) as u64;
-    let bytes = zip_of(&[
-        ("document.json".to_string(), doc.clone()),
-        ("versions/index.json".to_string(), index),
-        ("versions/a.json".to_string(), doc.clone()),
-        ("versions/b.json".to_string(), doc),
-    ]);
-    let loaded = load_limited(&bytes, IMAGE_BUDGET, total).unwrap();
-    assert_eq!(loaded.versions.len(), 1, "{:?}", loaded.issues);
-    assert!(loaded.issues.iter().any(|i| i.contains("version `b` was skipped")), "{:?}", loaded.issues);
+fn versions_not_inflated_on_open_all_load_and_are_saved() {
+    // The snapshots together are far past the total, which has room for the document and index.
+    let (bytes, doc, index) = with_history(MAX_VERSIONS);
+    let loaded = load_limited(&bytes, IMAGE_BUDGET, doc + index).unwrap();
+    assert_eq!(loaded.versions.len(), MAX_VERSIONS, "{:?}", loaded.issues);
+    assert_eq!(loaded.versions_past_budget, 0);
+    assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+    let saved = save_bytes_with_versions(&loaded.doc, None, &loaded.versions).unwrap();
+    let again = load_bytes_with_versions(&saved).unwrap();
+    assert_eq!(again.versions.len(), MAX_VERSIONS, "{:?}", again.issues);
+    assert!(again.versions.iter().all(|v| v.document().is_ok()));
+}
+
+#[test]
+fn versions_past_the_count_cap_are_left_out() {
+    let (bytes, ..) = with_history(MAX_VERSIONS + 2);
+    let loaded = load_bytes_with_versions(&bytes).unwrap();
+    assert_eq!(loaded.versions.len(), MAX_VERSIONS);
+    assert_eq!(loaded.versions_past_budget, 2, "kept in the file, so saving over it is refused");
 }
 
 #[test]

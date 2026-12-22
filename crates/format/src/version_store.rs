@@ -93,7 +93,7 @@ impl StoredVersion {
             return Err(FormatError::Corrupt("version snapshot is too large".to_string()));
         }
         let mut out = Vec::with_capacity(usize::try_from(declared.min(16 * 1024 * 1024)).unwrap_or(0));
-        // The open counted the declared size against the file's total: hold the member to it.
+        // Nothing was inflated at open: hold the member to the size it declares.
         let mut bounded = entry.take(declared.saturating_add(1));
         bounded.read_to_end(&mut out).map_err(|e| FormatError::Corrupt(e.to_string()))?;
         if out.len() as u64 != declared {
