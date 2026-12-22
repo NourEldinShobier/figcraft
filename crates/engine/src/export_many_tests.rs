@@ -93,3 +93,16 @@ fn the_icon_preset_bakes_transforms_and_uses_the_frames_box() {
     assert!(icon.contains("fill=\"currentColor\""), "{icon}");
     assert!(!icon.contains("<g"), "{icon}");
 }
+
+#[test]
+fn skip_unchanged_leaves_identical_files_and_naming_takes_the_key() {
+    let mut s = Session::new();
+    let a = ex(&mut s, "node.create", json!({"type": "frame", "name": "A", "key": "../.. ./x", "width": 8, "height": 8}))["id"].clone();
+    let dir = std::env::temp_dir().join(format!("figcraft-skip-{}", std::process::id()));
+    let p = json!({"ids": [a], "naming": "{key}.{ext}", "dir": dir.to_string_lossy(), "skipUnchanged": true});
+    let first = ex(&mut s, "file.exportMany", p.clone());
+    assert!(first["files"][0].get("unchanged").is_none());
+    assert_eq!(first["files"][0]["name"], "x.png");
+    assert_eq!(ex(&mut s, "file.exportMany", p)["files"][0]["unchanged"], true);
+    std::fs::remove_dir_all(dir).unwrap();
+}

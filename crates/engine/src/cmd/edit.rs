@@ -96,10 +96,33 @@ fn has_color(paints: &[figcraft_color::Paint], want: figcraft_color::Color) -> b
     paints.iter().any(|p| p.visible && matches!(&p.kind, figcraft_color::PaintKind::Solid { color } if color.to_rgba8() == want.to_rgba8()))
 }
 
+/// `nameNot`: a glob as `nameGlob` takes it, or `{regex}` as `nameRegex` takes it.
+enum NameNot {
+    Glob(Vec<char>),
+    Regex(regex::Regex),
+}
+
+impl NameNot {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Glob(g) => glob_match(g, &fold(name).chars().collect::<Vec<_>>()),
+            Self::Regex(r) => r.is_match(name),
+        }
+    }
+}
+
+/// A `nameRegex` pattern. The regex engine runs in linear time (so no look-around); the size limit
+/// bounds a hostile pattern's memory.
+fn name_pattern(cmd: &str, key: &str, src: &str) -> Result<regex::Regex> {
+    regex::RegexBuilder::new(src).case_insensitive(true).size_limit(1 << 20).build().map_err(|e| bad(cmd, format!("`{key}`: {e}")))
+}
+
 /// The filters of `node.find` beyond the substring ones, parsed once.
 struct Extra {
     name_regex: Option<regex::Regex>,
     name_glob: Option<Vec<char>>,
+    /// `nameNot`: layers whose name matches are left out.
+    name_not: Option<NameNot>,
     fill: Option<figcraft_color::Color>,
     stroke: Option<figcraft_color::Color>,
     stroke_weight: Option<(f64, f64)>,
@@ -120,14 +143,20 @@ impl Extra {
             None => None,
             Some(v) => {
                 let src = v.as_str().ok_or_else(|| bad(cmd, "`nameRegex` must be a string"))?;
-                // The regex engine runs in linear time; the size limit bounds a hostile pattern's memory.
-                let built = regex::RegexBuilder::new(src).case_insensitive(true).size_limit(1 << 20).build();
-                Some(built.map_err(|e| bad(cmd, format!("`nameRegex`: {e}")))?)
+                Some(name_pattern(cmd, "nameRegex", src)?)
             }
         };
         let name_glob = match get(p, "nameGlob") {
             None => None,
             Some(v) => Some(fold(v.as_str().ok_or_else(|| bad(cmd, "`nameGlob` must be a string"))?).chars().collect()),
+        };
+        let name_not = match get(p, "nameNot") {
+            None => None,
+            Some(Value::String(g)) => Some(NameNot::Glob(fold(g).chars().collect())),
+            Some(v) => {
+                let src = v.get("regex").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`nameNot` must be a glob string or {regex}"))?;
+                Some(NameNot::Regex(name_pattern(cmd, "nameNot", src)?))
+            }
         };
         let colour = |key: &str| -> Result<Option<figcraft_color::Color>> {
             get(p, key).map(|v| color_of(v).ok_or_else(|| bad(cmd, format!("`{key}` must be a colour like \"#RRGGBB\"")))).transpose()
@@ -143,6 +172,7 @@ impl Extra {
         Ok(Self {
             name_regex,
             name_glob,
+            name_not,
             fill: colour("fill")?,
             stroke: colour("stroke")?,
             stroke_weight: range_filter(cmd, p, "strokeWeight")?,
@@ -162,6 +192,7 @@ impl Extra {
         let within = |r: Option<(f64, f64)>, v: f64| r.is_none_or(|(lo, hi)| v >= lo - 1e-9 && v <= hi + 1e-9);
         if self.name_regex.as_ref().is_some_and(|r| !r.is_match(&n.name))
             || self.name_glob.as_ref().is_some_and(|g| !glob_match(g, &fold(&n.name).chars().collect::<Vec<_>>()))
+            || self.name_not.as_ref().is_some_and(|x| x.matches(&n.name))
             || self.fill.is_some_and(|c| !has_color(&n.fills, c))
             || self.stroke.is_some_and(|c| !has_color(&n.strokes, c))
             || self.stroke_weight.is_some() && (n.strokes.is_empty() || !within(self.stroke_weight, n.stroke.weight))
@@ -596,7 +627,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.find",
             "Find layers",
-            "{root? (strict descendants; default current page), name?, type? (canonical layer type), text?, component? (main component name), orphaned?: bool (instances without a main if true, with a main if false), nameRegex? (case-insensitive regular expression), nameGlob? (`*` and `?`, whole name, case-insensitive), fill? / stroke? (colour of a visible solid paint, e.g. \"#111111\"), strokeWeight? / width? / height? (a number, or {min?, max?} inclusive), parent? (direct parent id), variant? ({Property: \"Value\"} on a variant component or an instance of one), key? (exact layer key) / keyGlob? (`*` and `?`, case-sensitive), page? (page id, page name or \"all\"; default the current page; searched without switching to it, `root` wins), widthNot? / heightNot? (a number or a list of numbers: layers whose width / height differs from every one, within 0.01), outsideParent? (bool: true keeps layers whose box reaches more than 0.5 past the box of their parent frame, section or component, false the others; groups don't count as parents), edgeGap? ({edge: top|bottom|left|right, min?, max?} or a list of them, all must match: the gap between the layer's edge and the same edge of its parent frame, inclusive; bottom is parent height - (y + height), x and y as in `details`), details? (bool: also return `nodes`), limit? (0-10000; default 100)}: every filter must match; name, text and component are case-insensitive substrings, type is exact (any case); returns {ids, total} and does not select; with details also nodes: [{id, name, type, parent, x, y, width, height}] in the order of ids (x and y relative to the parent frame, groups don't count)",
+            "{root? (strict descendants; default current page), name?, type? (canonical layer type), text?, component? (main component name), orphaned?: bool (instances without a main if true, with a main if false), nameRegex? (case-insensitive regular expression), nameGlob? (`*` and `?`, whole name, case-insensitive), nameNot? (a nameGlob pattern, or {regex} as nameRegex takes it: matching names are left out; no look-around), fill? / stroke? (colour of a visible solid paint, e.g. \"#111111\"), strokeWeight? / width? / height? (a number, or {min?, max?} inclusive), parent? (direct parent id), variant? ({Property: \"Value\"} on a variant component or an instance of one), key? (exact layer key) / keyGlob? (`*` and `?`, case-sensitive), page? (page id, page name or \"all\"; default the current page; searched without switching to it, `root` wins), widthNot? / heightNot? (a number or a list of numbers: layers whose width / height differs from every one, within 0.01), outsideParent? (bool: true keeps layers whose box reaches more than 0.5 past the box of their parent frame, section or component, false the others; groups don't count as parents), edgeGap? ({edge: top|bottom|left|right, min?, max?} or a list of them, all must match: the gap between the layer's edge and the same edge of its parent frame, inclusive; bottom is parent height - (y + height), x and y as in `details`), details? (bool: also return `nodes`), limit? (0-10000; default 100)}: every filter must match; name, text and component are case-insensitive substrings, type is exact (any case); returns {ids, total} and does not select; with details also nodes: [{id, name, type, parent, x, y, width, height}] in the order of ids (x and y relative to the parent frame, groups don't count)",
             false,
             node_find
         ),

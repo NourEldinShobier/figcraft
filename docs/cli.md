@@ -142,8 +142,24 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `visual-diff <old> <new> [--match name|key] [--sheet changed.png]`
 
+Compares the top-level frames and sections of all pages of two files by pixels and prints JSON:
+`{unchanged, changed: [{name, changedPercent}], added, removed}`. Frames are paired by name, or by
+layer key with `--match key` (`changed` entries then carry `key`). Duplicate names or keys are listed
+under `ambiguous` and not compared; frames without a key are only counted under `unkeyed`; `skipped`
+lists frames that could not be drawn. Every frame is compared (there is no cap). `--sheet` (a `.png`
+path that is not one of the inputs) draws before, after and diff for each changed frame, 21 frames per
+sheet: `changed.png`, `changed-2.png`, ... and lists them under `sheets`. Exit code 0 even when frames
+differ.
+
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME]... [--naming PATTERN] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+
+- `--node` can be repeated: `export app.figcraft -o out --node Home --node Settings` writes those layers
+  into the folder `out`. With `--naming PATTERN` the file names follow the pattern: `{name}`, `{key}`
+  (the layer's key, else its name), `{id}`, `{scale}`, `{ext}`; `/` makes folders (for example
+  `--naming "{key}.{ext}"`). Neither goes with `--layout`, and `--out` must be a folder. A name that
+  several layers share is an error, also for a single `--node`: give the id instead.
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
   The name is kept as it is, except for the characters file systems refuse (`/ \ : * ? " < > |`
@@ -241,7 +257,7 @@ as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it 
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict] [--check] [--on-error stop|continue] [--timings]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -286,6 +302,21 @@ by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 
 `--out` saves the result by extension like `convert`.
 
+#### `--check`, `--on-error`, `--timings`
+
+- `--check` validates the script and runs nothing: nothing is opened or written. It lists every
+  unknown command, unknown parameter, bad step key and `$ref`/`$step` that names no earlier step (also
+  inside a `command.batch`), one JSON line each with `step`, `command`, `name` and `error`, and exits 1
+  if there is any.
+- `--on-error continue` rolls back only a step that fails and goes on. A step that uses a failed step
+  through `$ref`/`$step` is skipped (`"skipped": true`). Every failure prints a JSON line and an
+  `error:` line with the step number, command and `as` name. The exit code is 1 when any step did not
+  apply, and the file given with `--in` is never replaced (use another `--out`). The default,
+  `stop`, rolls the whole script back on the first failure.
+- `--timings` ends stdout with one JSON line: `{"timings": {"phases": {"load", "steps", "save"},
+  "total", "commands": {command: {"count", "seconds"}}, "slowest": [10 steps]}}`. The phases add up to
+  `total`, in seconds.
+
 Script formats: a JSON array of `{"command": id, "params": {...}}`, an object
 `{"commands": [...]}`, or JSON lines (one step per line; blank lines and `//` lines are skipped).
 
@@ -308,6 +339,37 @@ echo '[{"command": "file.newFromTemplate", "params": {"template": "dashboard"}}]
 figcraft-cli run start.json --out dashboard.figcraft
 figcraft-cli export dashboard.figcraft -o dashboard.png
 ```
+
+#### Example: build screens from a component, audit them, update them in place
+
+Give every layer a `key`. A rerun with `--in` then changes layers where they are (id, position and
+comments stay) instead of making copies. `node.upsert` creates the layer when no layer has the key.
+
+```json
+[
+  {"command": "node.upsert", "as": "button", "params": {"key": "ui/button", "type": "component", "name": "Button",
+    "x": -400, "y": 0, "width": 160, "height": 44, "replaceChildren": true,
+    "props": {"fill": "#2457F5", "cornerRadius": 8},
+    "children": [{"type": "text", "key": "ui/button/label", "text": "Continue", "x": 16, "y": 12,
+      "props": {"fontSize": 16, "fill": "#FFFFFF"}}]}},
+  {"command": "node.upsert", "as": "home", "params": {"key": "screen/home", "type": "frame", "name": "Home",
+    "x": 0, "y": 0, "width": 390, "height": 844, "replaceChildren": true,
+    "children": [{"type": "text", "key": "screen/home/title", "text": "Welcome", "x": 24, "y": 64, "props": {"fontSize": 32}}]}},
+  {"command": "instance.create", "params": {"component": {"$ref": "button"}, "parent": {"$ref": "home"}, "x": 24, "y": 760}},
+  {"command": "design.audit", "params": {"scope": "document", "minSeverity": "medium"}},
+  {"command": "measure.ink", "params": {"ids": [{"$ref": "home"}]}}
+]
+```
+
+```sh
+figcraft-cli run build.json --check                 # every bad step at once, nothing written
+figcraft-cli run build.json --out app.figcraft --timings
+figcraft-cli run build.json --in app.figcraft --in-place --on-error continue
+figcraft-cli visual-diff old.figcraft app.figcraft --match key --sheet changed.png
+```
+
+`replaceChildren` swaps a layer's children and reports `deletedCount`; without it, the children
+of an existing layer stay. The result of `node.upsert` has `created: true|false`.
 
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 

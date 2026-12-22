@@ -226,7 +226,10 @@ impl Session {
             let higher = boolean(p, "higherFigLimits").unwrap_or(false);
             return Ok(Some(LoadJob { path: name, variables, higher, roots: None, data: Some(data) }));
         };
-        crate::file_access::allow(&path, crate::file_access::Access::Read)?;
+        if let Err(refused) = crate::file_access::allow(&path, crate::file_access::Access::Read) {
+            // `file.open` itself decides whether an open file outside the folders may be reloaded.
+            return if boolean(p, "reload") == Some(true) { Ok(None) } else { Err(refused) };
+        }
         if tab_for(self, &path).is_some() {
             return Ok(None);
         }
@@ -263,7 +266,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return open_data(s, d, p, variables, activate);
     }
     let path = req_string("file.open", p, "path")?;
-    crate::file_access::allow(&path, crate::file_access::Access::Read)?;
+    if let Err(refused) = crate::file_access::allow(&path, crate::file_access::Access::Read) {
+        // Outside the folders, only a file already open in a clean tab may be read again.
+        let tab = tab_for(s, &path).and_then(|i| s.docs.get(i)).filter(|d| !d.is_dirty()).and_then(|d| d.path.clone());
+        let Some(tab) = tab.filter(|_| boolean(p, "reload") == Some(true)) else { return Err(refused) };
+        let mut again = p.clone();
+        again["path"] = json!(tab);
+        return crate::file_access::rereading(&path, &tab, || open(s, &again)).unwrap_or(Err(refused));
+    }
     // Already open (also through a path alias): switch to it, and say when the file changed on
     // disk since this tab read or saved it (`stale`), or read it again (`reload`).
     if let Some(i) = tab_for(s, &path) {
@@ -522,6 +532,13 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
 pub(super) fn revert(s: &mut Session) -> Result<()> {
     let path = s.ds()?.path.clone().ok_or_else(|| EngineError::Disabled("file.revert".into(), "the file was never saved".into()))?;
+    // A clean tab's own file may be read again although it is outside the agent's folders.
+    if !s.ds()?.is_dirty()
+        && !crate::file_access::allowed(&path, crate::file_access::Access::Read)
+        && let Some(done) = crate::file_access::rereading(&path, &path, || revert(s))
+    {
+        return done;
+    }
     super::cancel_saves(s, s.ds()?.uid);
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();

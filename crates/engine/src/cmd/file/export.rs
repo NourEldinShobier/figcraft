@@ -318,8 +318,12 @@ pub fn jobs_for(items: impl IntoIterator<Item = (NodeId, Vec<ExportSetting>)>, d
 /// The file path a layer name exports to, without extension: each `/` makes a folder; `.` and
 /// `..` segments are dropped, so it stays inside the export folder.
 fn export_path(name: &str) -> String {
-    let parts: Vec<String> =
-        name.split('/').map(|seg| safe_file_name(seg).trim().trim_end_matches('.').to_string()).filter(|seg| !seg.is_empty()).take(32).collect();
+    let parts: Vec<String> = name
+        .split('/')
+        .map(|seg| safe_file_name(seg).trim().trim_end_matches(['.', ' ']).to_string())
+        .filter(|seg| !seg.is_empty())
+        .take(32)
+        .collect();
     if parts.is_empty() { "Untitled".into() } else { parts.join("/") }
 }
 
@@ -594,6 +598,7 @@ pub(super) fn export_many(s: &mut Session, p: &Value) -> Result<Value> {
         "naming",
         "flatten",
         "dir",
+        "skipUnchanged",
         "iconPreset",
         "currentColor",
         "svgOutlineText",
@@ -648,6 +653,7 @@ pub(super) fn export_many(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("more than {MAX_MANY_FILES} files; export fewer layers, formats or scales")));
     }
     let dir = string(p, "dir");
+    let skip_unchanged = boolean(p, "skipUnchanged").unwrap_or(false);
     let mut taken = std::collections::HashSet::new();
     let (mut files, mut data) = (Vec::new(), serde_json::Map::new());
     for &layer in &ids {
@@ -661,8 +667,10 @@ pub(super) fn export_many(s: &mut Session, p: &Value) -> Result<Value> {
                     .unwrap_or_else(|| if !format.is_vector() && scales.len() > 1 { "{name}@{scale}x.{ext}" } else { "{name}.{ext}" }.to_string());
                 let shown = if format.is_vector() { 1.0 } else { scale };
                 let layer_name = if flatten { node.name.replace('/', "_") } else { node.name.clone() };
+                let layer_key = node.key().map_or_else(|| layer_name.clone(), |k| if flatten { k.replace('/', "_") } else { k.to_string() });
                 let name = template
                     .replace("{name}", &layer_name)
+                    .replace("{key}", &layer_key)
                     .replace("{id}", &layer.to_string())
                     .replace("{scale}", &scale_label(shown))
                     .replace("{format}", format.ext())
@@ -681,7 +689,11 @@ pub(super) fn export_many(s: &mut Session, p: &Value) -> Result<Value> {
                             let _ = crate::file_access::create_dir_all(parent);
                         }
                         let path = path.to_string_lossy().to_string();
-                        write(&path, &bytes)?;
+                        if skip_unchanged && crate::file_access::read_capped(&path, bytes.len() as u64).is_ok_and(|old| old == bytes) {
+                            f["unchanged"] = json!(true);
+                        } else {
+                            write(&path, &bytes)?;
+                        }
                         f["path"] = json!(path);
                     }
                     None => {

@@ -106,7 +106,7 @@ fn find_props() -> Value {
             "edgeGap": {"description": "The gap between the layer's edge and its parent's same edge: {edge, min?, max?} or a list of them (all must hold)", "anyOf": [gap.clone(), {"type": "array", "items": gap}]},
             "details": boolean("Also return `nodes`: [{id, name, type, parent, x, y, width, height}] for the matches (x/y relative to the parent)"),
             "name": string("Case-insensitive substring of the layer name"),
-            "nameRegex": string("Case-insensitive regular expression, matched anywhere in the name"),
+            "nameRegex": string("Case-insensitive regular expression, matched anywhere in the name; look-around is not supported (use nameNot to exclude)"),
             "nameGlob": string("`*` and `?` against the whole name, case-insensitive"),
             "type": string("Layer type: PAGE, FRAME, GROUP, SECTION, RECTANGLE, ELLIPSE, POLYGON, STAR, LINE, VECTOR, TEXT, BOOLEAN_OPERATION, COMPONENT, COMPONENT_SET, INSTANCE or SLICE (case-insensitive)"),
             "text": string("Case-insensitive substring of a text layer's characters"),
@@ -723,7 +723,7 @@ fn tools() -> Vec<Value> {
         tool(
             "export_many",
             "Export many",
-            "Export each layer (default: the selection, else every top-level layer of the page) on its own in every format and scale of `formats` x `scales`, without export settings on the layers (engine `file.exportMany`): 6 icons x png/svg x 1/2/4x is one call. Names follow `naming` (`{name}`, `{id}`, `{scale}`, `{format}`, `{ext}`; default `{name}@{scale}x.{ext}` for raster with several scales, else `{name}.{ext}`; `/` in a name makes folders; repeated names get ` 2`). With `dir` the files are written there and the result lists `path`s; without it the files come back base64-encoded in `data` ({name: base64}). `iconPreset` (with optional `currentColor`) tidies SVGs for icons. Returns `{files: [{name, id, format, scale, bytes, path?}], data?}`.",
+            "Export each layer (default: the selection, else every top-level layer of the page) on its own in every format and scale of `formats` x `scales`, without export settings on the layers (engine `file.exportMany`): 6 icons x png/svg x 1/2/4x is one call. Names follow `naming` (`{name}`, `{key}` (the layer's key, else its name), `{id}`, `{scale}`, `{format}`, `{ext}`; default `{name}@{scale}x.{ext}` for raster with several scales, else `{name}.{ext}`; `/` in a name makes folders; repeated names get ` 2`). With `dir` the files are written there and the result lists `path`s (with `skipUnchanged`, a file already holding the same bytes is not rewritten and its entry says unchanged); without it the files come back base64-encoded in `data` ({name: base64}). `iconPreset` (with optional `currentColor`) tidies SVGs for icons. Returns `{files: [{name, id, format, scale, bytes, path?}], data?}`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export, each on its own (default: the selection, else the page's top-level layers)"),
@@ -731,6 +731,7 @@ fn tools() -> Vec<Value> {
                     "scales": {"type": "array", "items": {"type": "number"}, "description": "Pixel scales for raster formats (default [1]; svg, pdf and xml ignore them)"},
                     "naming": string("File name template, e.g. \"{name}@{scale}x.{ext}\""),
                     "dir": string("Folder to write into (absolute path recommended); omit to get base64 `data`"),
+                    "skipUnchanged": boolean("With dir: leave a file that already holds the same bytes (default false)"),
                     "iconPreset": boolean("SVG: tidy for icons (baked transforms, no needless groups or clips, 3 decimals, the layer's box as view box)"),
                     "currentColor": {"type": ["boolean", "string"], "description": "With iconPreset: true = the icon's only colour, or a hex colour, becomes `currentColor`"},
                     "svgOutlineText": boolean("SVG: text as outlines (default true)"),

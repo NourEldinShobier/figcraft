@@ -1,10 +1,12 @@
 //! The file subcommands: info, export, convert, render and run.
 
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PrintSettings, VdCompat};
-use figcraft_engine::{BatchScope, BatchStep, Session};
+use figcraft_engine::{BatchScope, BatchStep, EngineError, Session};
 use serde_json::{Value, json};
 
 use crate::{CliError, CliResult, Io};
@@ -28,6 +30,32 @@ pub fn load(path: &str, io: &mut Io) -> CliResult<Document> {
 /// The document with the loader's notes (repairs of a damaged file, or import warnings).
 pub(crate) fn load_noted(path: &str) -> CliResult<(Document, Vec<String>)> {
     figcraft_engine::cmd::file::load(path).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))
+}
+
+/// `visual-diff`: the frames that differ between two files, and optionally their contact sheets.
+pub fn visual_diff(old: &str, new: &str, by_key: bool, sheet: Option<&str>, io: &mut Io) -> CliResult<i32> {
+    let (before, now) = (load(old, io)?, load(new, io)?);
+    let mut written: Vec<String> = Vec::new();
+    let mut emit = |png: &[u8]| {
+        let Some(first) = sheet else { return Ok(()) };
+        let path = match written.len() {
+            0 => first.to_string(),
+            n => format!("{}-{}.png", first.get(..first.len().saturating_sub(4)).unwrap_or(first), n + 1),
+        };
+        if figcraft_engine::file_access::same_file(&path, old) || figcraft_engine::file_access::same_file(&path, new) {
+            return Err(format!("the sheet {path} is one of the inputs"));
+        }
+        write(&path, png).map_err(|e| e.to_string())?;
+        written.push(path);
+        Ok(())
+    };
+    let wanted: Option<figcraft_engine::cmd::verify::SheetSink> = if sheet.is_some() { Some(&mut emit) } else { None };
+    let mut out = figcraft_engine::cmd::verify::visual_diff_documents(&before, &now, by_key, wanted)?;
+    if sheet.is_some() {
+        out["sheets"] = json!(written);
+    }
+    outln!(io, "{}", serde_json::to_string_pretty(&out).map_err(|e| CliError::Failed(e.to_string()))?);
+    Ok(0)
 }
 
 fn ext(path: &str) -> String {
@@ -81,10 +109,22 @@ fn find_node(doc: &Document, page: NodeId, q: &str) -> CliResult<NodeId> {
     {
         return Ok(id);
     }
-    doc.find_by_name(q, Some(page))
-        .into_iter()
-        .find(|i| doc.node(*i).is_some_and(|n| n.name == q))
-        .or_else(|| doc.find_by_name(q, None).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.name == q)))
+    let exact = |within: Option<NodeId>| {
+        let mut found = doc.find_by_name(q, within);
+        found.retain(|i| doc.node(*i).is_some_and(|n| n.name == q));
+        found
+    };
+    let mut found = exact(Some(page));
+    if found.is_empty() {
+        found = exact(None);
+    }
+    if found.len() > 1 {
+        let ids: Vec<String> = found.iter().take(5).map(ToString::to_string).collect();
+        return Err(CliError::Failed(format!("`{}` names {} layers (ids {}): say which by id", plain(q), found.len(), ids.join(", "))));
+    }
+    found
+        .first()
+        .copied()
         .or_else(|| doc.find_by_name(q, Some(page)).into_iter().next())
         .ok_or_else(|| CliError::Failed(format!("no layer with id or name `{q}`")))
 }
@@ -287,7 +327,9 @@ pub struct Target {
     pub format: Option<String>,
     pub scale: f64,
     pub page: Option<String>,
-    pub node: Option<String>,
+    pub node: Vec<String>,
+    /// File names inside the folder <OUT>, as `file.exportMany`'s `naming`.
+    pub naming: Option<String>,
     /// PDF only.
     pub print: PrintSettings,
     /// Android Vector Drawable (XML) only.
@@ -335,13 +377,39 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         return Ok(0);
     }
     let page = page_named(&doc, t.page.as_deref())?;
-    let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
+    let (scale, print) = (t.scale, &t.print);
     let fmt = match t.format.as_deref() {
         Some(f) => image_format(&f.to_ascii_lowercase())
             .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|penpot|source)")))?,
         None => image_format(&ext(out)).unwrap_or(ExportFormat::Png),
     };
-    let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
+    let targets = t.node.iter().map(|q| find_node(&doc, page, q)).collect::<CliResult<Vec<_>>>()?;
+    if targets.len() > 1 || t.naming.is_some() {
+        if image_format(&ext(out)).is_some() || t.layout.is_some() {
+            return Err(CliError::Usage("several --node and --naming write into a folder: --out is that folder, without --layout".into()));
+        }
+        if t.strict && fmt == ExportFormat::VectorDrawable {
+            return Err(CliError::Usage("--strict xml exports one --node at a time, without --naming".into()));
+        }
+        let ids = if targets.is_empty() { folder_ids(&doc, page, None) } else { targets };
+        if ids.is_empty() {
+            return Err(CliError::Failed("the page is empty: nothing to export".into()));
+        }
+        let mut params = json!({"ids": ids, "formats": [fmt.ext()], "scales": [scale], "dir": out, "vdCompat": t.vd_compat,
+            "bleed": print.bleed, "cropMarks": print.crop_marks, "bleedMarks": print.bleed_marks, "cmyk": print.cmyk});
+        if let Some(naming) = &t.naming {
+            params["naming"] = json!(naming);
+        }
+        let r = Session::with_document(doc).execute("file.exportMany", &params).map_err(|e| CliError::Failed(e.to_string()))?;
+        for f in r["files"].as_array().into_iter().flatten() {
+            for w in f["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                errln!(io, "note: {}", plain(w));
+            }
+            outln!(io, "{}", f["path"].as_str().unwrap_or_default());
+        }
+        return Ok(0);
+    }
+    let target = targets.first().copied();
     let single = image_format(&ext(out)).is_some();
     if let Some(layout) = layout {
         let ids = folder_ids(&doc, page, target);
@@ -481,7 +549,12 @@ pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>, io: &mut Io
 
 /// Parse a script: a JSON array of steps, `{"commands": [...]}`, or JSON lines.
 pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
-    let steps: Vec<Value> = match serde_json::from_str::<Value>(text) {
+    raw_steps(text)?.iter().enumerate().map(|(i, s)| parse_step(i, s)).collect()
+}
+
+/// The script's steps before each one is validated.
+fn raw_steps(text: &str) -> Result<Vec<Value>, String> {
+    Ok(match serde_json::from_str::<Value>(text) {
         Ok(Value::Array(a)) => a,
         Ok(Value::Object(o)) if o.contains_key("commands") => {
             o.get("commands").and_then(Value::as_array).cloned().ok_or("`commands` must be an array")?
@@ -494,31 +567,178 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
             .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
             .map(|(i, l)| serde_json::from_str::<Value>(l).map_err(|e| format!("line {}: {e}", i + 1)))
             .collect::<Result<_, _>>()?,
+    })
+}
+
+fn parse_step(i: usize, s: &Value) -> Result<BatchStep, String> {
+    let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
+    figcraft_engine::batch::refuse_unknown_step_keys(i, s).map_err(|e| e.to_string())?;
+    let params = match s.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
     };
-    steps
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
-            figcraft_engine::batch::refuse_unknown_step_keys(i, &s).map_err(|e| e.to_string())?;
-            let params = match s.get("params") {
-                None | Some(Value::Null) => json!({}),
-                Some(p @ Value::Object(_)) => p.clone(),
-                Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
-            };
-            let name = figcraft_engine::batch::step_name(i, &s).map_err(|e| e.to_string())?;
-            Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
-        })
-        .collect()
+    let name = figcraft_engine::batch::step_name(i, s).map_err(|e| e.to_string())?;
+    Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
 }
 
 /// The largest script `run` reads (one may carry images as base64): a device, a pipe or a larger
 /// file is refused before it is read (#1114).
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
-pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+fn read_script(script: &str) -> CliResult<String> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
-    let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
+    String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))
+}
+
+/// What a step's params refer to (`$step` / `$ref`), the way the engine reads them: a nested
+/// `command.batch`'s own `commands` refer to its own steps.
+fn references<'a>(command: &str, params: &'a Value) -> Vec<&'a serde_json::Map<String, Value>> {
+    let mut found = Vec::new();
+    let mut stack: Vec<&Value> = match params.as_object() {
+        Some(o) if command == "command.batch" => o.iter().filter(|(k, _)| *k != "commands").map(|(_, v)| v).collect(),
+        _ => vec![params],
+    };
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(o) if o.contains_key("$step") || o.contains_key("$ref") => found.push(o),
+            Value::Object(o) => stack.extend(o.values()),
+            Value::Array(a) => stack.extend(a),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The earlier step a reference points at, if there is one.
+fn referred(r: &serde_json::Map<String, Value>, step: usize, names: &HashMap<String, usize>) -> Option<usize> {
+    let target = match r.get("$step") {
+        Some(n) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
+        None => r.get("$ref").and_then(Value::as_str).and_then(|n| names.get(n).copied()),
+    };
+    target.filter(|t| *t < step)
+}
+
+/// One thing wrong with a script, and the step it is in (`3.1` inside a nested `command.batch`).
+struct Problem {
+    step: String,
+    command: String,
+    name: Option<String>,
+    error: String,
+}
+
+/// Every problem of `steps` that shows without running them.
+fn check_steps(steps: &[Value], at: &str, found: &mut Vec<Problem>) {
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for (i, raw) in steps.iter().enumerate() {
+        let command = raw.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = raw.get("as").and_then(Value::as_str).map(str::to_string);
+        let here = format!("{at}{i}");
+        let mut errors = Vec::new();
+        let mut nested = None;
+        match parse_step(i, raw) {
+            Err(e) => errors.push(e),
+            Ok(step) => {
+                if figcraft_engine::cmd::find_command(&step.command).is_none() {
+                    errors.push(format!("unknown command `{}`", step.command));
+                } else if let Err(e) = figcraft_engine::cmd::refuse_unknown_params(&step.command, &step.params) {
+                    errors.push(e.to_string());
+                }
+                for r in references(&step.command, &step.params) {
+                    if referred(r, i, &names).is_none() {
+                        let what = r.iter().find(|(k, _)| *k == "$step" || *k == "$ref").map(|(k, v)| format!("{k} {v}")).unwrap_or_default();
+                        errors.push(format!("{what} names no earlier step"));
+                    }
+                }
+                if step.command == "command.batch" {
+                    nested = step.params.get("commands").and_then(Value::as_array).cloned();
+                }
+            }
+        }
+        if let Some(n) = &name {
+            match names.get(n) {
+                Some(first) => errors.push(format!("`as` \"{n}\" is already step {first}'s name")),
+                None => {
+                    names.insert(n.clone(), i);
+                }
+            }
+        }
+        found.extend(errors.into_iter().map(|error| Problem { step: here.clone(), command: command.clone(), name: name.clone(), error }));
+        if let Some(nested) = nested {
+            check_steps(&nested, &format!("{here}."), found);
+        }
+    }
+}
+
+/// `run --check`: list every problem of the script; open, run and write nothing.
+fn check_script(script: &str, io: &mut Io) -> CliResult<i32> {
+    let steps = raw_steps(&read_script(script)?).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let mut found = Vec::new();
+    check_steps(&steps, "", &mut found);
+    for p in &found {
+        let step: Value = p.step.parse::<u64>().map_or_else(|_| json!(p.step), |n| json!(n));
+        outln!(io, "{}", json!({"step": step, "command": p.command, "name": p.name, "ok": false, "error": p.error}));
+    }
+    if found.is_empty() {
+        errln!(io, "{}: {} steps, no problems", plain(script), steps.len());
+        return Ok(0);
+    }
+    errln!(io, "error: {} problem(s) in {}", found.len(), plain(script));
+    Ok(1)
+}
+
+/// How `run` goes about it.
+#[derive(Clone, Copy, Default)]
+pub struct RunOptions {
+    /// Only list the script's problems.
+    pub check: bool,
+    /// Roll a failed step back alone and go on.
+    pub keep_going: bool,
+    /// Report where the time went.
+    pub timings: bool,
+}
+
+const SLOWEST_STEPS: usize = 10;
+
+/// The `--timings` line: the phases `load`, `steps` and `save` add up to `total`.
+fn timings_report(steps: &[BatchStep], took: &[(usize, Duration)], load: Duration, ran: Duration, total: Duration) -> Value {
+    let mut by_command: BTreeMap<&str, (usize, Duration)> = BTreeMap::new();
+    for (i, t) in took {
+        if let Some(step) = steps.get(*i) {
+            let entry = by_command.entry(step.command.as_str()).or_default();
+            entry.0 += 1;
+            entry.1 += *t;
+        }
+    }
+    let commands: serde_json::Map<String, Value> =
+        by_command.into_iter().map(|(c, (n, t))| (c.to_string(), json!({"count": n, "seconds": t.as_secs_f64()}))).collect();
+    let mut slow = took.to_vec();
+    slow.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let slowest: Vec<Value> = slow
+        .into_iter()
+        .take(SLOWEST_STEPS)
+        .filter_map(|(i, t)| steps.get(i).map(|s| json!({"step": i, "command": s.command, "name": s.name, "seconds": t.as_secs_f64()})))
+        .collect();
+    let save = total.saturating_sub(load).saturating_sub(ran);
+    json!({"timings": {
+        "phases": {"load": load.as_secs_f64(), "steps": ran.as_secs_f64(), "save": save.as_secs_f64()},
+        "total": total.as_secs_f64(),
+        "commands": commands,
+        "slowest": slowest,
+    }})
+}
+
+#[cfg(test)]
+pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+    run_script_with(script, input, out, strict, RunOptions::default(), io)
+}
+
+pub fn run_script_with(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, options: RunOptions, io: &mut Io) -> CliResult<i32> {
+    if options.check {
+        return check_script(script, io);
+    }
+    let start = Instant::now();
+    let text = read_script(script)?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let (mut s, input_images_left_out) = match input {
         Some(path) => {
@@ -535,39 +755,97 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     // earlier steps applied. The result lines are held back until the script is through, so none of
     // them reports work that was rolled back.
     let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+    let load = start.elapsed();
+    let names: HashMap<String, usize> = steps.iter().enumerate().filter_map(|(i, s)| s.name.clone().map(|n| (n, i))).collect();
     let mut failed_at = 0;
+    let mut took = Vec::new();
+    // With `--on-error continue`: the steps that didn't apply, whether each was skipped, and why.
+    let mut failures: BTreeMap<usize, (bool, String)> = BTreeMap::new();
     let outcome = s.grouped(&format!("run {script}"), |s| {
         for (i, step) in steps.iter().enumerate() {
             failed_at = i;
-            s.batch_step(&mut scope, &step.command, &step.params)?;
+            let needs = references(&step.command, &step.params).into_iter().filter_map(|r| referred(r, i, &names)).find(|t| failures.contains_key(t));
+            if options.keep_going
+                && let Some(needed) = needs
+            {
+                scope.push_failed();
+                failures.insert(i, (true, format!("skipped: it uses step {needed}, which did not apply")));
+                continue;
+            }
+            let began = Instant::now();
+            let result = if options.keep_going {
+                s.batch_step_isolated(&mut scope, &step.command, &step.params)
+            } else {
+                s.batch_step(&mut scope, &step.command, &step.params)
+            };
+            took.push((i, began.elapsed()));
             s.ui_requests.clear();
+            match result {
+                Err(e) if options.keep_going && !matches!(e, EngineError::Waiting) => {
+                    failures.insert(i, (false, e.to_string()));
+                }
+                other => other?,
+            }
         }
         Ok(())
     });
+    let ran = start.elapsed().saturating_sub(load);
+    let named = |i: usize| steps.get(i).and_then(|s| s.name.as_deref()).map_or_else(String::new, |n| format!(", as \"{}\"", plain(n)));
+    let failed_line = |i: usize, error: &str| {
+        let step = steps.get(i);
+        let mut v = json!({"step": i, "command": step.map_or("", |s| s.command.as_str()), "ok": false, "error": error});
+        if let Some(name) = step.and_then(|s| s.name.as_deref()) {
+            v["name"] = json!(name);
+        }
+        v
+    };
     if let Err(e) = outcome {
         let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
         let i = failed_at;
-        outln!(io, "{}", json!({"step": i, "command": cmd, "ok": false, "error": e.to_string(), "rolledBack": true}));
+        let mut v = failed_line(i, &e.to_string());
+        v["rolledBack"] = json!(true);
+        outln!(io, "{v}");
         // Plugin-supplied text: escape terminal controls and line breaks.
-        errln!(io, "error: step {i} ({}) failed: {}", plain(cmd), plain(&e.to_string()));
+        errln!(io, "error: step {i} ({}{}) failed: {}", plain(cmd), named(i), plain(&e.to_string()));
         errln!(io, "the script's document changes were rolled back");
+        if options.timings {
+            outln!(io, "{}", timings_report(&steps, &took, load, ran, start.elapsed()));
+        }
         return Ok(1);
     }
     for (i, (step, v)) in steps.iter().zip(scope.results()).enumerate() {
-        outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+        match failures.get(&i) {
+            None => outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v})),
+            Some((skipped, error)) => {
+                let mut v = failed_line(i, error);
+                if *skipped {
+                    v["skipped"] = json!(true);
+                }
+                outln!(io, "{v}");
+                let what = if *skipped { "" } else { " failed:" };
+                errln!(io, "error: step {i} ({}{}){what} {}", plain(&step.command), named(i), plain(error));
+            }
+        }
     }
     if let Some(out) = out {
-        let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
-        refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
-        if ext(out) == "figcraft" {
-            // Through the engine, so the version history is kept.
-            write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;
+        if !failures.is_empty() && input.is_some_and(|input| crate::same_file(out, input)) {
+            errln!(io, "error: {} left as it was: not every step applied", plain(out));
         } else {
-            write_doc(&ds.doc, ds.page, out, strict, io)?;
+            let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
+            refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
+            if ext(out) == "figcraft" {
+                // Through the engine, so the version history is kept.
+                write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;
+            } else {
+                write_doc(&ds.doc, ds.page, out, strict, io)?;
+            }
+            errln!(io, "wrote {out}");
         }
-        errln!(io, "wrote {out}");
     }
-    Ok(0)
+    if options.timings {
+        outln!(io, "{}", timings_report(&steps, &took, load, ran, start.elapsed()));
+    }
+    Ok(i32::from(!failures.is_empty()))
 }
 
 /// Link the components of `file` (a `.figcraft`) to their code as `mappings` (a

@@ -40,6 +40,7 @@ pub struct Cli {
 pub enum Command {
     Info(InfoArgs),
     Diff(DiffArgs),
+    VisualDiff(VisualDiffArgs),
     Export(ExportArgs),
     Convert(ConvertArgs),
     Render(RenderArgs),
@@ -105,6 +106,40 @@ pub struct DiffArgs {
     pub roots: RootArgs,
 }
 
+/// Compare two files' frames pixel by pixel
+///
+/// Pairs the top-level frames and sections of every page and prints JSON: {unchanged, changed:
+/// [{name, changedPercent}], added, removed}. A name or key that several frames of one file share
+/// is listed under `ambiguous` and not compared; with --match key, frames without a key are only
+/// counted, under `unkeyed`.
+#[derive(Args)]
+pub struct VisualDiffArgs {
+    /// The document before
+    #[arg(value_name = "OLD")]
+    pub old: String,
+    /// The document after
+    #[arg(value_name = "NEW")]
+    pub new: String,
+    /// What pairs a frame of OLD with one of NEW
+    #[arg(long = "match", value_enum, default_value = "name")]
+    pub matching: FrameMatch,
+    /// Draw each changed frame as before, after and diff; more than 21 continue in <name>-2.png
+    #[arg(long, value_name = "PNG", value_parser = png_path)]
+    pub sheet: Option<String>,
+    #[command(flatten)]
+    pub roots: RootArgs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FrameMatch {
+    Name,
+    Key,
+}
+
+fn png_path(s: &str) -> Result<String, String> {
+    if s.to_ascii_lowercase().ends_with(".png") { Ok(s.to_string()) } else { Err("must end in .png".into()) }
+}
+
 /// Export frames, a layer or the whole file
 ///
 /// <OUT> is a folder: one file per top-level frame of the page. An <OUT> with an image extension,
@@ -128,9 +163,13 @@ pub struct ExportArgs {
     /// The page to export (default the first non-divider page)
     #[arg(long, value_name = "NAME")]
     pub page: Option<String>,
-    /// The layer to export, by id (12 or 0:12) or name
-    #[arg(long, value_name = "ID|NAME")]
-    pub node: Option<String>,
+    /// A layer to export, by id (12 or 0:12) or name; repeat it for several (<OUT> is then a folder)
+    #[arg(long, value_name = "ID|NAME", action = ArgAction::Append)]
+    pub node: Vec<String>,
+    /// File names inside the folder <OUT>: {name}, {key} (the name without a key), {id}, {scale},
+    /// {ext}; `/` makes folders
+    #[arg(long, value_name = "PATTERN", conflicts_with = "layout")]
+    pub naming: Option<String>,
     /// PDF: grow each page by this bleed, in points or a length like 3mm or 0.125in (up to 2in)
     #[arg(long, value_name = "LENGTH", value_parser = bleed, default_value = "0")]
     pub bleed: f64,
@@ -236,6 +275,17 @@ pub struct RunArgs {
     /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]
     pub strict: bool,
+    /// Only validate the script (commands, parameter names, $ref and $step) and list every problem;
+    /// nothing is opened, run or written
+    #[arg(long)]
+    pub check: bool,
+    /// stop: a failed step rolls the whole script back. continue: it rolls back alone, steps using
+    /// it are skipped, exit 1, and --in is never replaced
+    #[arg(long, value_name = "stop|continue", value_parser = ["stop", "continue"], default_value = "stop")]
+    pub on_error: String,
+    /// Print a last JSON line with the seconds per phase and command, and the slowest steps
+    #[arg(long)]
+    pub timings: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -525,7 +575,7 @@ mod tests {
             panic!("export")
         };
         assert_eq!((a.file.as_str(), a.out.as_str(), a.format.as_deref()), ("app.figcraft", "poster.pdf", Some("pdf")));
-        assert_eq!((a.scale.scale, a.page.as_deref(), a.node.as_deref()), (2.0, Some("Screens"), Some("Poster")));
+        assert_eq!((a.scale.scale, a.page.as_deref(), a.node.join(",")), (2.0, Some("Screens"), "Poster".to_string()));
         let print = a.print();
         assert!((print.bleed - 3.0 * 72.0 / 25.4).abs() < 1e-9, "{}", print.bleed);
         assert!(print.crop_marks && print.bleed_marks && print.cmyk);

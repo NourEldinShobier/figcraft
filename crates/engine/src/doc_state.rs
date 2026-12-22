@@ -265,6 +265,20 @@ impl DocState {
         self.disk_conflict = None;
     }
 
+    /// The file changed on disk under unsaved changes: auto-save leaves it alone until the person
+    /// reloads it or keeps theirs elsewhere.
+    pub fn has_disk_conflict(&self) -> bool {
+        self.disk_conflict.is_some()
+    }
+
+    /// Record the conflict a refused save found; true when there is one.
+    pub fn note_disk_conflict(&mut self) -> bool {
+        if self.changed_on_disk() {
+            self.disk_conflict = self.path.as_deref().and_then(|p| library::stat(p).ok());
+        }
+        self.has_disk_conflict()
+    }
+
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
         self.images_left_in_file.as_ref().filter(|(file, _)| file_access::same_file(file, path)).map(|(_, count)| *count)
     }

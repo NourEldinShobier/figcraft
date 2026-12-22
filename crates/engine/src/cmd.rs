@@ -24,6 +24,7 @@ pub mod history;
 pub mod idlists;
 pub mod image;
 pub mod import_html;
+pub mod ink;
 pub mod instfill;
 pub mod keys;
 pub mod layername;
@@ -141,6 +142,7 @@ fn registry() -> &'static Registry {
         list.extend(create::specs());
         list.extend(edit::specs());
         list.extend(keys::specs());
+        list.extend(ink::specs());
         list.extend(lists::specs());
         list.extend(idlists::specs());
         list.extend(adjust::specs());

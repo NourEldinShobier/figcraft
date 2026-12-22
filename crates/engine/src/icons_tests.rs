@@ -110,3 +110,55 @@ fn an_archive_without_icons_installs_nothing() {
     assert!(refused.is_err());
     assert!(!fa::exists(into.join("bootstrap")));
 }
+
+#[test]
+fn an_added_library_is_listed_and_its_icon_sits_in_its_box_at_every_size() {
+    const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M6,3H18V21H6Z"/></svg>"#;
+    let from = dir().unwrap().join("source-mine");
+    fa::create_dir_all(&from).unwrap();
+    fa::write(from.join("mic.svg"), DOT.as_bytes()).unwrap();
+    fa::write(from.join("Bad Name.svg"), DOT.as_bytes()).unwrap();
+    let mut s = Session::new();
+    let added = s.execute("icons.addLibrary", &json!({"folder": from, "id": "mine"})).unwrap();
+    assert_eq!((added["icons"].as_u64(), added["skipped"].clone()), (Some(1), json!(["Bad Name.svg"])));
+    assert!(s.execute("icons.addLibrary", &json!({"folder": from, "id": "phosphor"})).is_err());
+    let listed = s.execute("icons.libraries", &json!({})).unwrap();
+    assert!(listed["libraries"].as_array().unwrap().iter().any(|l| l["id"] == "mine" && l["installed"] == true), "{listed}");
+    assert_eq!(s.execute("icons.search", &json!({"library": "mine"})).unwrap()["total"], 1);
+
+    for size in [12.0, 18.0, 24.0, 96.0] {
+        let r = s.execute("icons.insert", &json!({"library": "mine", "name": "mic", "size": size, "strokeWeight": 1.5, "x": 0, "y": 0})).unwrap();
+        let id = serde_json::from_value(r["id"].clone()).unwrap();
+        let doc = s.doc().unwrap();
+        let icon = doc.node(id).unwrap();
+        assert_eq!((icon.width, icon.height), (size, size));
+        assert_eq!(icon.transform, figcraft_geom::Affine::IDENTITY);
+        let k = size / 24.0;
+        let path = doc.node(*icon.children.first().unwrap()).unwrap();
+        let at = path.transform.translation();
+        for (have, want) in [(at.x, 6.0 * k), (at.y, 3.0 * k), (path.width, 12.0 * k), (path.height, 18.0 * k)] {
+            assert!((have - want).abs() < 1e-6, "size {size}: {have} {want}");
+        }
+        assert_eq!(path.stroke.weight, 1.5);
+    }
+
+    let r = s
+        .execute("node.create", &json!({"type": "vector", "path": "M6,3H18V21H6Z", "viewBox": [0, 0, 24, 24], "width": 48, "x": 10, "y": 20}))
+        .unwrap();
+    let id = serde_json::from_value(r["id"].clone()).unwrap();
+    let n = s.doc().unwrap().node(id).unwrap();
+    let at = n.transform.translation();
+    assert_eq!((at.x, at.y, n.width, n.height), (22.0, 26.0, 24.0, 36.0));
+
+    // A replacement cut short between its two renames: the old library comes back.
+    s.execute("icons.addLibrary", &json!({"folder": from, "id": "cut"})).unwrap();
+    let user = crate::icons::dir().unwrap().join(crate::icons::USER);
+    std::fs::rename(user.join("cut"), user.join("cut.old")).unwrap();
+    *crate::icons::LISTED.lock().unwrap() = None;
+    assert!(crate::icons::library("cut").is_some() && user.join("cut").is_dir() && !user.join("cut.old").exists());
+    s.execute("icons.removeLibrary", &json!({"id": "cut"})).unwrap();
+    assert!(crate::icons::library("cut").is_none());
+
+    s.execute("icons.removeLibrary", &json!({"id": "mine"})).unwrap();
+    assert!(s.execute("icons.search", &json!({"library": "mine"})).is_err());
+}

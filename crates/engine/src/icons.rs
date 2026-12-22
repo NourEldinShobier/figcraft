@@ -89,6 +89,9 @@ fn is_name(s: &str) -> bool {
 const MAX_SVG: u64 = 256 * 1024;
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 const ALLOWED: &str = "downloads-allowed";
+/// The folder of added libraries, and the most icons one holds.
+const USER: &str = "user";
+const MAX_ICONS: usize = 10_000;
 
 /// Library id → its download in this process.
 static JOBS: Mutex<BTreeMap<&'static str, Download>> = Mutex::new(BTreeMap::new());
@@ -124,12 +127,70 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 pub fn library(id: &str) -> Option<&'static Library> {
-    LIBRARIES.iter().find(|l| l.id == id)
+    libraries().into_iter().find(|l| l.id == id)
+}
+
+/// What [`libraries`] last listed: the Icons tab asks every frame. `icons.addLibrary` and
+/// `icons.removeLibrary` empty it, and hold it while they change the folder.
+static LISTED: Mutex<Option<Vec<&'static Library>>> = Mutex::new(None);
+
+/// The built-in libraries, then the ones added with `icons.addLibrary`.
+pub fn libraries() -> Vec<&'static Library> {
+    LISTED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(scan_libraries).clone()
+}
+
+/// Put back a library that a replacement cut short left as `<id>.old`.
+fn restore_cut_short(user: &Path) {
+    for old in fa::read_dir(user).into_iter().flatten() {
+        let Some(id) = old.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_suffix(".old")) else { continue };
+        let dest = user.join(id);
+        if is_name(id) && !fa::exists(&dest) {
+            // Left for the next listing if it can't be renamed now.
+            let _ = fa::rename(&old, &dest);
+        }
+    }
+}
+
+fn scan_libraries() -> Vec<&'static Library> {
+    if let Some(d) = dir() {
+        fa::app_owned(|| restore_cut_short(&d.join(USER)));
+    }
+    let mut list: Vec<&'static Library> = LIBRARIES.iter().collect();
+    let mut ids: Vec<String> = dir()
+        .and_then(|d| fa::app_owned(|| fa::read_dir(d.join(USER))).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+        .filter(|id| is_name(id) && !LIBRARIES.iter().any(|l| l.id == id))
+        .collect();
+    ids.sort();
+    list.extend(ids.iter().map(|id| user_library(id)));
+    list
+}
+
+/// Added libraries as [`Library`] values: one per id for the life of the process.
+fn user_library(id: &str) -> &'static Library {
+    static KNOWN: Mutex<BTreeMap<String, &'static Library>> = Mutex::new(BTreeMap::new());
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).entry(id.to_string()).or_insert_with(|| {
+        let id: &'static str = Box::leak(id.to_string().into_boxed_str());
+        Box::leak(Box::new(Library { id, name: id, licence: "", variants: &["regular"], url: "", size: 0, sha256: "", place: |_| None }))
+    })
+}
+
+/// Where `lib`'s variants are, under the icons folder `d`.
+fn lib_dir(d: &Path, lib: &Library) -> PathBuf {
+    if lib.url.is_empty() { d.join(USER).join(lib.id) } else { d.join(lib.id) }
+}
+
+fn forget_names(id: &str) {
+    if let Some(cache) = NAMES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        cache.retain(|(cached, _), _| *cached != id);
+    }
 }
 
 /// Whether `lib`'s icons are on this computer.
 pub fn installed(lib: &Library) -> bool {
-    dir().is_some_and(|d| fa::app_owned(|| fa::is_dir(d.join(lib.id).join(lib.variants[0]))))
+    dir().is_some_and(|d| fa::app_owned(|| fa::is_dir(lib_dir(&d, lib).join(lib.variants[0]))))
 }
 
 /// Whether the user allowed downloading icon libraries.
@@ -157,7 +218,7 @@ pub fn names(lib: &'static Library, variant: &str) -> Arc<[String]> {
         return found.clone();
     }
     let mut list: Vec<String> = dir()
-        .and_then(|d| fa::app_owned(|| fa::read_dir(d.join(lib.id).join(variant))).ok())
+        .and_then(|d| fa::app_owned(|| fa::read_dir(lib_dir(&d, lib).join(variant))).ok())
         .into_iter()
         .flatten()
         .filter_map(|p| p.file_name()?.to_str()?.strip_suffix(".svg").filter(|n| is_name(n)).map(str::to_string))
@@ -189,7 +250,7 @@ pub fn svg(lib: &Library, variant: &str, name: &str, color: Color) -> std::resul
     if !installed(lib) {
         return Err(format!("{} isn't downloaded; download it in the Icons tab or with icons.download", lib.name));
     }
-    let path = dir().ok_or("this system has no folder for app data")?.join(lib.id).join(variant).join(format!("{name}.svg"));
+    let path = lib_dir(&dir().ok_or("this system has no folder for app data")?, lib).join(variant).join(format!("{name}.svg"));
     let bytes = fa::app_owned(|| fa::read_capped(&path, MAX_SVG)).map_err(|_| format!("{} has no icon `{name}` in {variant}", lib.name))?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{}'s icon `{name}` isn't text", lib.name))?;
     Ok(text.replace("currentColor", &color.to_css_hex()))
@@ -239,9 +300,7 @@ fn unpack_into(lib: &Library, tgz: &[u8], into: &Path) -> std::result::Result<us
         fa::remove_dir_all(&dest).map_err(|e| fail(&e))?;
     }
     fa::rename(&part, &dest).map_err(|e| fail(&e))?;
-    if let Some(cache) = NAMES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-        cache.retain(|(id, _), _| *id != lib.id);
-    }
+    forget_names(lib.id);
     Ok(icons)
 }
 
@@ -269,7 +328,8 @@ fn fetch(lib: &'static Library) -> std::result::Result<Vec<u8>, String> {
 
 fn lib_param(cmd: &str, p: &Value) -> Result<&'static Library> {
     let id = req_string(cmd, p, "library")?;
-    library(&id).ok_or_else(|| bad(cmd, format!("no icon library `{id}`; there are {}", LIBRARIES.map(|l| l.id).join(", "))))
+    library(&id)
+        .ok_or_else(|| bad(cmd, format!("no icon library `{id}`; there are {}", libraries().iter().map(|l| l.id).collect::<Vec<_>>().join(", "))))
 }
 
 fn state_json(lib: &Library) -> Value {
@@ -324,8 +384,8 @@ fn search_cmd(_: &mut Session, p: &Value) -> Result<Value> {
     // Without a library, a variant only some libraries have searches just those.
     let libs: Vec<&'static Library> = match (p.get("library"), string(p, "variant")) {
         (Some(_), _) => vec![lib_param(CMD, p)?],
-        (None, Some(v)) => LIBRARIES.iter().filter(|l| installed(l) && l.variants.contains(&v.as_str())).collect(),
-        (None, None) => LIBRARIES.iter().filter(|l| installed(l)).collect(),
+        (None, Some(v)) => libraries().into_iter().filter(|l| installed(l) && l.variants.contains(&v.as_str())).collect(),
+        (None, None) => libraries().into_iter().filter(|l| installed(l)).collect(),
     };
     let query = string(p, "query").unwrap_or_default();
     let limit = num(p, "limit").map_or(200, |n| n.clamp(1.0, 2000.0) as usize);
@@ -344,7 +404,108 @@ fn search_cmd(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"icons": icons, "total": total}))
 }
 
-/// `icons.insert`: an icon as a frame of vector layers, centred on a point.
+/// `icons.addLibrary`: the `.svg` files of a folder, copied into the icons folder as a library.
+/// Agents may add and remove these without consent, unlike `icons.download`: nothing is fetched,
+/// reads stay in the agent's folders, and removing deletes only FigCraft's copy.
+fn add_library(_: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "icons.addLibrary";
+    let id = user_id(CMD, p)?;
+    let folder = PathBuf::from(req_string(CMD, p, "folder")?);
+    if fa::link_metadata(&folder)?.is_symlink() {
+        return Err(bad(CMD, "`folder` is a link; give the folder itself"));
+    }
+    let mut paths = fa::read_dir(&folder)?;
+    paths.sort();
+    let (mut files, mut skipped, mut total) = (Vec::new(), Vec::new(), 0u64);
+    for path in paths {
+        let Some(file) = path.file_name().map(|f| f.to_string_lossy().into_owned()) else { continue };
+        let Some(stem) = file.strip_suffix(".svg") else { continue };
+        if fa::link_metadata(&path)?.is_symlink() {
+            return Err(bad(CMD, format!("`{file}` is a link; links are not copied")));
+        }
+        if !is_name(stem) {
+            skipped.push(file);
+            continue;
+        }
+        let bytes = fa::read_capped(&path, MAX_SVG)?;
+        total += bytes.len() as u64;
+        if total > MAX_UNPACKED || files.len() >= MAX_ICONS {
+            return Err(bad(CMD, format!("`folder` holds more than {MAX_ICONS} icons or {} MB of them", MAX_UNPACKED / 1024 / 1024)));
+        }
+        files.push((file, bytes));
+    }
+    if files.is_empty() {
+        return Err(bad(CMD, "`folder` has no .svg files named with lowercase letters, digits and -"));
+    }
+    let into = dir().ok_or_else(|| EngineError::Other("this system has no folder for app data".into()))?.join(USER);
+    fa::app_owned(|| {
+        // A name no library id can have, so a half-copied folder is never listed.
+        let part = into.join(format!("{id}.part"));
+        let _ = fa::remove_dir_all(&part);
+        let variant = part.join("regular");
+        fa::create_dir_all(&variant)?;
+        for (file, bytes) in &files {
+            fa::write(variant.join(file), bytes)?;
+        }
+        let dest = into.join(&id);
+        // The old library is moved aside, not deleted, until the new one is in its place.
+        let old = into.join(format!("{id}.old"));
+        let mut listed = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
+        *listed = None;
+        if fa::exists(&dest) {
+            if fa::exists(&old) {
+                fa::remove_dir_all(&old)?;
+            }
+            fa::rename(&dest, &old)?;
+        }
+        if let Err(e) = fa::rename(&part, &dest) {
+            // If this fails too, the next listing puts it back.
+            let _ = fa::rename(&old, &dest);
+            return Err(e);
+        }
+        // A leftover is never listed, and the next replacement removes it.
+        let _ = fa::remove_dir_all(&old);
+        Ok(())
+    })?;
+    forget_names(&id);
+    Ok(json!({"id": id, "icons": files.len(), "skipped": skipped}))
+}
+
+/// `icons.removeLibrary`: delete an added library's copy of its icons.
+fn remove_library(_: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "icons.removeLibrary";
+    let id = user_id(CMD, p)?;
+    let path = dir().ok_or_else(|| EngineError::Other("this system has no folder for app data".into()))?.join(USER).join(&id);
+    fa::app_owned(|| {
+        if !fa::is_dir(&path) {
+            return Err(bad(CMD, format!("no added icon library `{id}`")));
+        }
+        let mut listed = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
+        *listed = None;
+        // A copy set aside by a replacement cut short would bring the library back.
+        let old = path.with_extension("old");
+        if fa::exists(&old) {
+            fa::remove_dir_all(&old)?;
+        }
+        fa::remove_dir_all(&path)
+    })?;
+    forget_names(&id);
+    Ok(json!({"id": id}))
+}
+
+/// The `id` of a library that can be added or removed.
+fn user_id(cmd: &str, p: &Value) -> Result<String> {
+    let id = req_string(cmd, p, "id")?;
+    if !is_name(&id) {
+        return Err(bad(cmd, "`id` is 1 to 64 lowercase letters, digits and -"));
+    }
+    if LIBRARIES.iter().any(|l| l.id == id) {
+        return Err(bad(cmd, format!("`{id}` is a built-in library")));
+    }
+    Ok(id)
+}
+
+/// `icons.insert`: an icon as a frame of vector layers, its box at a point.
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "icons.insert";
     let lib = lib_param(CMD, p)?;
@@ -358,18 +519,43 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         Some(c) => Color::from_hex_or_name(&c).ok_or_else(|| bad(CMD, format!("`{c}` is not a colour")))?,
         None => Color::BLACK,
     };
+    let weight = num(p, "strokeWeight");
+    if weight.is_some_and(|w| !(0.0..=1000.0).contains(&w)) {
+        return Err(bad(CMD, "`strokeWeight` is from 0 to 1000"));
+    }
     let text = svg(lib, &variant, &name, color).map_err(|e| bad(CMD, e))?;
     let page = s.page()?;
+    let parent = crate::params::opt_id(CMD, p, "parent")?;
+    let into = parent.unwrap_or(page);
+    let pn = s.doc()?.get(into)?;
+    if !pn.kind.is_container() {
+        return Err(bad(CMD, format!("{into} can't contain layers")));
+    }
+    let follows = pn.kind.bounds_follow_children();
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-    let (x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    // With nowhere asked for, the middle of the view; in a `parent`, its top left.
+    let middle = (parent.is_none() && num(p, "x").is_none() && num(p, "y").is_none()).then_some(center);
     let doc = s.doc_mut()?;
-    let id = figcraft_svg::import_svg(doc, text.as_bytes(), page, 0.0, 0.0, &name).map_err(|e| bad(CMD, e.to_string()))?;
+    let space = if follows { doc.frame_relative(into) } else { figcraft_geom::Affine::IDENTITY };
+    let id = figcraft_svg::import_svg(doc, text.as_bytes(), into, 0.0, 0.0, &name).map_err(|e| bad(CMD, e.to_string()))?;
     let side = doc.get(id).map(|n| n.width.max(n.height))?;
     if side > 0.0 {
         crate::cmd::arrange::scale_node(doc, id, size / side)?;
     }
+    if let Some(w) = weight {
+        for i in doc.subtree(id) {
+            let n = doc.get_mut(i)?;
+            if !n.strokes.is_empty() {
+                n.stroke.weight = w;
+            }
+        }
+    }
     let n = doc.get_mut(id)?;
-    n.transform = figcraft_geom::Affine::translate(((x - n.width / 2.0).round(), (y - n.height / 2.0).round()));
+    let at = match middle {
+        Some((cx, cy)) => ((cx - n.width / 2.0).round(), (cy - n.height / 2.0).round()),
+        None => (num(p, "x").unwrap_or(0.0), num(p, "y").unwrap_or(0.0)),
+    };
+    n.transform = space.inverse() * figcraft_geom::Affine::translate(at);
     s.set_selection(vec![id]);
     Ok(json!({"id": id}))
 }
@@ -380,9 +566,9 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.libraries",
             "Icon libraries",
-            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
+            "{}  the icon libraries (Phosphor Icons, Bootstrap Icons and added ones), whether each is downloaded, and whether downloading them is turned on → {allowed, libraries: [{id, name, licence, variants, installed, state?: downloading|failed, done?, total?, error?}]}",
             false,
-            |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": LIBRARIES.iter().map(state_json).collect::<Vec<_>>()}))
+            |_, _| Ok(json!({"allowed": downloads_allowed(), "libraries": libraries().into_iter().map(state_json).collect::<Vec<_>>()}))
         ),
         spec!(
             "icons.download",
@@ -401,10 +587,18 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "icons.insert",
             "Insert icon",
-            "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap: regular|fill), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), x?, y? (its centre; default: the middle of the view)}  places a downloaded icon as a frame of vector layers on the current page and selects it → {id}",
+            "{library, name, variant? (Phosphor: regular|thin|light|bold|fill|duotone; Bootstrap: regular|fill), size? (px, 1–4096, default 24), color? (hex or CSS name, default black), strokeWeight? (px, not scaled with size; layers that have a stroke), parent? (id; default: the current page), x?, y? (the icon box's top left, relative to the parent; default: centred in the view, or 0,0 in a parent)}  places an icon as a frame of vector layers and selects it → {id}",
             true,
             insert
         ),
+        spec!(
+            "icons.addLibrary",
+            "Add icon library",
+            "{folder (its .svg files; no links; at most 256 KB each, 64 MB and 10000 files together), id (lowercase letters, digits, -; not a built-in's)}  copies them into FigCraft's icons folder as a library, replacing one of the same id → {id, icons, skipped: [files whose names aren't lowercase letters, digits, -]}",
+            false,
+            add_library
+        ),
+        spec!("icons.removeLibrary", "Remove icon library", "{id}  deletes a library added with icons.addLibrary → {id}", false, remove_library),
     ]
 }
 

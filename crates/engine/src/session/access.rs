@@ -49,11 +49,26 @@ impl Session {
                 }
             }
         }
-        let closed = id.and_then(|id| self.closed_docs.iter().rev().find(|(uid, _)| *uid == id)).map(|(_, who)| who.as_str());
+        let closed = id.and_then(|id| self.closed_docs.iter().rev().find(|(uid, ..)| *uid == id));
         Err(EngineError::Other(match closed {
-            Some(who) if Some(who) == self.caller_label() => format!("no open document {target}: this client closed it"),
-            Some(who) if who == USER => format!("no open document {target}: it was closed by the user"),
-            Some(who) => format!("no open document {target}: it was closed by another client ({who})"),
+            Some((_, who, path)) => {
+                let by = if Some(who.as_str()) == self.caller_label() {
+                    "this client closed it".to_string()
+                } else if who == USER {
+                    "it was closed by the user".to_string()
+                } else {
+                    format!("it was closed by another client ({who})")
+                };
+                // An agent hears of a path only inside the folders it was given.
+                let told = path.as_deref().filter(|p| {
+                    (!self.is_agent_call() || crate::file_access::current().is_some())
+                        && crate::file_access::allowed(p, crate::file_access::Access::Read)
+                });
+                match told {
+                    Some(p) => format!("no open document {target}: {by}; its file was {p}"),
+                    None => format!("no open document {target}: {by}"),
+                }
+            }
             None => format!(
                 "no open document {target} (`document` takes an `id` from doc.list, an open file's path, or the name of the only open file that has it)"
             ),

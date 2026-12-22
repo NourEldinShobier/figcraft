@@ -59,9 +59,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.create",
             "Create layer",
-            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, key? (a stable name for the layer: later ids can say it), absolute? (true: outside an auto-layout parent's flow, at x/y; a frame with `props.layout` made in an auto-layout parent without `height` hugs its content vertically), text? | characters? (for text), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
+            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, key? (a stable name for the layer: later ids can say it), absolute? (true: outside an auto-layout parent's flow, at x/y; a frame with `props.layout` made in an auto-layout parent without `height` hugs its content vertically), text? | characters? (for text), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), viewBox? ([x,y,w,h] with `path`: x/y is the box's top left, the path keeps its place inside it, width/height scale the box, stroke width unscaled), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
             true,
             create
+        ),
+        spec!(
+            "node.upsert",
+            "Create or update layer by key",
+            "{key (the layer's stable name), type (as node.create), parent? (id or {key}; used only when the layer is made), replaceChildren? (default false), x?, y?, width?, height?, index?, name?, absolute?, text? | characters?, path? | points?, closed?, props? {node.set keys}, select? (default true), children? ([node.create params])}  A key no layer has: makes the layer like node.create → {id, created: true, children?}. A key a layer has: that layer keeps its id, position and comments and gets what is passed (parent and index are ignored; points and closed can't update); with replaceChildren its children are deleted and `children` made in their place → {id, created: false, deletedCount, children?}; without it its children are left alone. A different type is an error. One undo step",
+            true,
+            upsert
         ),
         spec!(
             "frame.create",
@@ -106,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.create",
             "Vector",
-            "{path (SVG path data) | points [[x,y],..], closed?, x?, y? (move the path's own origin: the layer's left/top is x/y plus the box's unscaled offset), width?, height? (scale the path; one keeps its proportion), parent?, index?, name?, props?, select? (default true)}",
+            "{path (SVG path data) | points [[x,y],..], closed?, x?, y? (move the path's own origin: the layer's left/top is x/y plus the box's unscaled offset), width?, height? (scale the path; one keeps its proportion), viewBox? ([x,y,w,h] with `path`: x/y is the box's top left, the path keeps its place inside it, width/height scale the box, stroke width unscaled), parent?, index?, name?, props?, select? (default true)}",
             true,
             |s, p| create_kind(s, p, "vector")
         ),
@@ -306,9 +313,16 @@ fn keep_fixed_text_height(cmd: &str, doc: &mut Document, nid: NodeId, p: &Value)
 /// `field` path (`children/1/id`). A refused child names its place (`children[1].children[0]: …`)
 /// and nothing is made.
 pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "node.create";
     let mut out = create_layer(s, p)?;
     let Some(kids) = get(p, "children") else { return Ok(out) };
+    let id = out["id"].clone();
+    out["children"] = Value::Array(create_children(s, &id, kids)?);
+    Ok(out)
+}
+
+/// `children` of `node.create` / `node.upsert`, made inside `parent` in order.
+fn create_children(s: &mut Session, parent: &Value, kids: &Value) -> Result<Vec<Value>> {
+    let cmd = "node.create";
     let Value::Array(kids) = kids else { return Err(bad(cmd, "`children` must be a list of node.create params")) };
     // The path of the child the error came from, in front of the error.
     let at = |i: usize, e: crate::EngineError| match e {
@@ -325,12 +339,91 @@ pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(at(i, bad(cmd, "a child's parent is the layer it is listed under: leave `parent` out")));
         }
         let mut kid = kid.clone();
-        kid.insert("parent".into(), out["id"].clone());
+        kid.insert("parent".into(), parent.clone());
         kid.insert("select".into(), json!(false));
         let kid = Value::Object(kid);
         made.push(super::refuse_unknown_params(cmd, &kid).and_then(|()| create(s, &kid)).map_err(|e| at(i, e))?);
     }
-    out["children"] = Value::Array(made);
+    Ok(made)
+}
+
+/// `node.upsert`: `node.create` when no layer has the key, else `node.set` on the one that has it.
+fn upsert(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "node.upsert";
+    let key = string(p, "key").filter(|k| !k.is_empty()).ok_or_else(|| bad(cmd, "`key` is required"))?;
+    let t = string(p, "type").ok_or_else(|| bad(cmd, "`type` is required"))?;
+    let (kind, _) = kind_for(&t).ok_or_else(|| bad(cmd, format!("unknown type `{t}`")))?;
+    let replace = boolean(p, "replaceChildren").unwrap_or(false);
+    let Some(id) = s.doc()?.node_by_key(&key) else {
+        let mut q = p.as_object().cloned().unwrap_or_default();
+        q.remove("replaceChildren");
+        let mut out = create(s, &Value::Object(q))?;
+        out["created"] = json!(true);
+        return Ok(out);
+    };
+    let node = s.doc()?.get(id)?;
+    if std::mem::discriminant(&node.kind) != std::mem::discriminant(&kind) {
+        return Err(bad(cmd, format!("the key `{key}` names a {} (layer {id}), not a {t}", node.kind.type_name())));
+    }
+    if get(p, "points").is_some() || get(p, "closed").is_some() {
+        return Err(bad(cmd, "`points` and `closed` can't update an existing layer: give `path`"));
+    }
+    let mut set = serde_json::Map::new();
+    for name in ["name", "x", "y", "width", "height", "absolute", "path", "characters"] {
+        if let Some(v) = get(p, name) {
+            set.insert(name.into(), v.clone());
+        }
+    }
+    if let Some(v) = get(p, "text") {
+        set.insert("characters".into(), v.clone());
+    }
+    // As in `node.create`, a path's own origin sits at x/y.
+    if let Some(d) = string(p, "path") {
+        let offset = path_network(cmd, &d, num(p, "width"), num(p, "height"))?.offset;
+        for (name, by) in [("x", offset.0), ("y", offset.1)] {
+            if let Some(v) = num(p, name) {
+                set.insert(name.into(), json!(v + by));
+            }
+        }
+    }
+    if let Some(Value::Object(props)) = get(p, "props") {
+        set.extend(props.clone());
+    }
+    let selection = s.ds()?.selection.clone();
+    let mut deleted = 0;
+    if replace {
+        let doc = s.doc_mut()?;
+        if crate::assets::components::inside_instance(doc, id) {
+            return Err(bad(cmd, "the children of a layer inside an instance can't be replaced"));
+        }
+        let old = doc.get(id)?.children.clone();
+        let mut stack = old.clone();
+        while let Some(c) = stack.pop() {
+            deleted += 1;
+            stack.extend(doc.node(c).map(|n| n.children.clone()).unwrap_or_default());
+        }
+        for c in old {
+            doc.remove(c)?;
+        }
+    }
+    let mut out = json!({"id": id, "created": false, "deletedCount": deleted});
+    if !set.is_empty() {
+        let node_set = super::find_command("node.set").ok_or_else(|| crate::EngineError::UnknownCommand("node.set".into()))?;
+        let done = (node_set.run)(s, &json!({"ids": [id], "props": set}))?;
+        if let Some(w) = done.get("warnings") {
+            out["warnings"] = w.clone();
+        }
+    }
+    if replace && let Some(kids) = get(p, "children") {
+        out["children"] = Value::Array(create_children(s, &json!(id), kids)?);
+    }
+    let selection = if boolean(p, "select").unwrap_or(true) {
+        vec![id]
+    } else {
+        let doc = s.doc()?;
+        selection.into_iter().filter(|i| doc.node(*i).is_some()).collect()
+    };
+    s.set_selection(selection);
     Ok(out)
 }
 
@@ -360,6 +453,30 @@ fn place_in_parent(cmd: &str, doc: &mut Document, (nid, parent): (NodeId, NodeId
         super::keys::claim(cmd, doc, nid, Some(&k))?;
     }
     Ok(())
+}
+
+/// `viewBox`: `[x, y, width, height]`, for a vector made from `path`.
+fn view_box_of(cmd: &str, p: &Value, base: &str) -> Result<Option<[f64; 4]>> {
+    let Some(v) = get(p, "viewBox") else { return Ok(None) };
+    if base != "Vector" || string(p, "path").is_none() {
+        return Err(bad(cmd, "`viewBox` needs a vector with `path`"));
+    }
+    let b: Option<Vec<f64>> = v.as_array().and_then(|a| a.iter().map(f64_of).collect());
+    match b.as_deref() {
+        Some(&[x, y, w, h]) if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => Ok(Some([x, y, w, h])),
+        _ => Err(bad(cmd, "`viewBox` is [x, y, width, height] with a positive width and height")),
+    }
+}
+
+/// [`path_network`], or with a view box: the size asked for is the box's, and the offset is from
+/// the box's top left.
+fn path_in_box(cmd: &str, d: &str, asked: (Option<f64>, Option<f64>), view_box: Option<[f64; 4]>) -> Result<PathShape> {
+    let Some([vx, vy, vw, vh]) = view_box else { return path_network(cmd, d, asked.0, asked.1) };
+    let own = path_network(cmd, d, None, None)?;
+    let (sx, sy) = vector_scale(asked.0, asked.1, vw, vh, "a viewBox").map_err(|e| bad(cmd, e))?;
+    let mut shape = path_network(cmd, d, Some(own.width * sx), Some(own.height * sy))?;
+    shape.offset = ((own.offset.0 - vx) * sx, (own.offset.1 - vy) * sy);
+    Ok(shape)
 }
 
 fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
@@ -393,9 +510,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     // for, scale the geometry: both sides independently, one side proportionally.
     let mut offset = (0.0, 0.0);
     let asked = (num(p, "width"), num(p, "height"));
+    let view_box = view_box_of(cmd, p, base)?;
     if let NodeKind::Vector { network } = &mut kind {
         if let Some(d) = string(p, "path") {
-            let shape = path_network(cmd, &d, asked.0, asked.1)?;
+            let shape = path_in_box(cmd, &d, asked, view_box)?;
             *network = (shape.network).into();
             if boolean(p, "closed") == Some(false) {
                 network.regions.clear();

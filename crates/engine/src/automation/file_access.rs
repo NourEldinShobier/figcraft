@@ -157,7 +157,10 @@ fn outside(asked: &str, roots: &[PathBuf], what: &str) -> String {
         return format!("automation path rejected: no folder may be {what} (no root for it was given): {asked}");
     }
     let shown: Vec<String> = roots.iter().map(|r| shown(r)).collect();
-    format!("automation path rejected: {asked} is outside the folders that may be {what}: {}", shown.join(", "))
+    format!(
+        "automation path rejected: {asked} is outside the folders that may be {what}: {}. The person sets the agent folders in Preferences > AI agents",
+        shown.join(", ")
+    )
 }
 
 /// Why a path is refused before it is resolved (#1094).
@@ -390,6 +393,23 @@ pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
         }
     }
     same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Run `f` able to read `open`, an open tab's file, although it is outside the roots, so that it
+/// can be read again. Only when `asked` names that very file, and only that file is added, to the
+/// read side. `None` (`f` not run) otherwise, or when this thread isn't confined.
+pub(crate) fn rereading<R>(asked: &str, open: &str, f: impl FnOnce() -> R) -> Option<R> {
+    let mut roots = Roots::clone(current()?.as_ref());
+    let (asked, open) = (Path::new(asked), Path::new(open));
+    let all = [roots.read.as_slice(), roots.write.as_slice()].concat();
+    if cfg!(windows) && [asked, open].into_iter().any(|p| refused_unresolved(p, &all).is_some()) {
+        return None;
+    }
+    if asked != open && !same_file::is_same_file(asked, open).unwrap_or(false) {
+        return None;
+    }
+    roots.read.push(std::fs::canonicalize(open).ok()?);
+    Some(scoped(Some(Arc::new(roots)), f))
 }
 
 /// `p` without Windows' `\\?\` prefix, for messages.

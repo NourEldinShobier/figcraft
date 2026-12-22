@@ -54,7 +54,7 @@ struct Thumbs(HashMap<(String, Color32), Option<egui::TextureHandle>>);
 
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let installed: Vec<&'static Library> = LIBRARIES.iter().filter(|l| icons::installed(l)).collect();
+    let installed: Vec<&'static Library> = icons::libraries().into_iter().filter(|l| icons::installed(l)).collect();
     offer_downloads(app, ui, &installed);
     let choice_id = Id::unique("icons_choice");
     let mut c: Choice = ui.data(|d| d.get_temp(choice_id)).unwrap_or_default();

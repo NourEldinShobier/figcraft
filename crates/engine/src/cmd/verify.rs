@@ -425,6 +425,118 @@ fn visual_diff(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+// ---------- two documents ----------
+
+/// Takes each finished contact sheet as PNG bytes.
+pub type SheetSink<'a> = &'a mut dyn FnMut(&[u8]) -> std::result::Result<(), String>;
+
+/// The top-level frames and sections of every page, grouped by name or layer key, and how many
+/// have no key to be matched by.
+fn frames_by(doc: &Document, by_key: bool) -> (Vec<String>, BTreeMap<String, Vec<NodeId>>, usize) {
+    let (mut order, mut groups, mut unkeyed) = (Vec::new(), BTreeMap::<String, Vec<NodeId>>::new(), 0);
+    for page in &doc.pages {
+        for id in doc.node(*page).map(|n| n.children.as_slice()).unwrap_or_default() {
+            let Some(n) = doc.node(*id).filter(|_| is_frame(doc, *id)) else { continue };
+            let Some(k) = (if by_key { n.key() } else { Some(n.name.as_str()) }) else {
+                unkeyed += 1;
+                continue;
+            };
+            let ids = groups.entry(k.to_string()).or_default();
+            if ids.is_empty() {
+                order.push(k.to_string());
+            }
+            ids.push(*id);
+        }
+    }
+    (order, groups, unkeyed)
+}
+
+/// Composes the cells collected so far into one sheet and hands it to `emit`.
+fn flush_sheet(cells: &mut Vec<Pixmap>, emit: SheetSink<'_>) -> std::result::Result<(), String> {
+    if cells.is_empty() {
+        return Ok(());
+    }
+    let png = crate::sheet::compose(cells, 3, 2400).and_then(|px| figcraft_render::encode_png(&px))?;
+    cells.clear();
+    emit(&png)
+}
+
+/// `visual.diff` between two documents (`figcraft-cli visual-diff`): the top-level frames of all
+/// pages, paired by name, or by layer key with `by_key`, and compared pixel by pixel. Every frame
+/// is compared, one pair at a time. With `sheet`, the changed frames are drawn as before, after and
+/// diff rows, one PNG for every [`SHEET_FRAMES`] of them, each handed over as it fills.
+/// → `{unchanged, changed: [{name, key?, changedPercent}], added: [name], removed: [name],
+/// ambiguous?: [{name, old, new}], unkeyed?: {old, new}, skipped?: [{name, reason}]}`.
+pub fn visual_diff_documents(old: &Document, new: &Document, by_key: bool, mut sheet: Option<SheetSink<'_>>) -> std::result::Result<Value, String> {
+    let (old_order, before, old_unkeyed) = frames_by(old, by_key);
+    let (new_order, now, new_unkeyed) = frames_by(new, by_key);
+    let gone = old_order.iter().filter(|k| !now.contains_key(*k));
+    let (mut unchanged, mut changed, mut added, mut removed) = (0usize, Vec::new(), Vec::new(), Vec::new());
+    let (mut ambiguous, mut skipped, mut cells) = (Vec::new(), Vec::new(), Vec::new());
+    for k in new_order.iter().chain(gone) {
+        let a = before.get(k).map(Vec::as_slice).unwrap_or_default();
+        let b = now.get(k).map(Vec::as_slice).unwrap_or_default();
+        if a.len() > 1 || b.len() > 1 {
+            ambiguous.push(json!({"name": k, "old": a.len(), "new": b.len()}));
+            continue;
+        }
+        let (a, b) = match (a.first(), b.first()) {
+            (Some(a), Some(b)) => (*a, *b),
+            (None, _) => {
+                added.push(json!(k));
+                continue;
+            }
+            (_, None) => {
+                removed.push(json!(k));
+                continue;
+            }
+        };
+        let name = new.node(b).map(|n| n.name.clone()).unwrap_or_default();
+        let (Some(sa), Some(sb)) = (size_of(old, a), size_of(new, b)) else {
+            skipped.push(json!({"name": name, "reason": "nothing to draw"}));
+            continue;
+        };
+        let eff = (MAX_PIXELS / (sa.0.max(sb.0) * sa.1.max(sb.1)).max(1.0)).sqrt().clamp(0.01, 1.0);
+        let (Some(pa), Some(pb)) = (render(old, a, eff), render(new, b, eff)) else {
+            skipped.push(json!({"name": name, "reason": "too large to render"}));
+            continue;
+        };
+        let Some(d) = compare(&pa, &pb, sheet.is_some()) else {
+            skipped.push(json!({"name": name, "reason": "out of memory"}));
+            continue;
+        };
+        if d.changed == 0 {
+            unchanged += 1;
+            continue;
+        }
+        let mut e = json!({"name": name, "changedPercent": round(d.changed as f64 * 100.0 / d.total.max(1) as f64, 3)});
+        if by_key {
+            e["key"] = json!(k);
+        }
+        changed.push(e);
+        if let (Some(emit), Some(mask)) = (sheet.as_mut(), d.mask) {
+            cells.extend([pa, pb, mask]);
+            if cells.len() >= SHEET_FRAMES * 3 {
+                flush_sheet(&mut cells, &mut **emit)?;
+            }
+        }
+    }
+    if let Some(emit) = sheet {
+        flush_sheet(&mut cells, emit)?;
+    }
+    let mut out = json!({"unchanged": unchanged, "changed": changed, "added": added, "removed": removed});
+    if !ambiguous.is_empty() {
+        out["ambiguous"] = json!(ambiguous);
+    }
+    if old_unkeyed + new_unkeyed > 0 {
+        out["unkeyed"] = json!({"old": old_unkeyed, "new": new_unkeyed});
+    }
+    if !skipped.is_empty() {
+        out["skipped"] = json!(skipped);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use figcraft_doc::NodeId;
@@ -485,6 +597,38 @@ mod tests {
         guarded_set(&mut s, &[rects[1]], json!({"x": 20}));
         let fixed = ex(&mut s, "check.changes", json!({"since": v2["id"]}));
         assert_eq!((fixed["new"].clone(), fixed["resolved"].clone()), (json!(0), json!(1)), "{fixed}");
+    }
+
+    #[test]
+    fn two_documents_compare_every_frame_and_page_the_sheet() {
+        use figcraft_doc::color::{Color, Paint};
+        use figcraft_doc::{Document, NodeKind};
+        let mut old = Document::new("Many");
+        let page = old.first_page().unwrap();
+        let mut frames = Vec::new();
+        for i in 0..60 {
+            let f = old.create(page, NodeKind::Frame, &format!("F{i}"), f64::from(i) * 20.0, 0.0, 10.0, 10.0).unwrap();
+            old.node_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+            frames.push(f);
+        }
+        for _ in 0..2 {
+            old.create(page, NodeKind::Frame, "Twin", 0.0, 40.0, 10.0, 10.0).unwrap();
+        }
+        let mut new = old.clone();
+        for f in frames.iter().skip(35) {
+            new.node_mut(*f).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        }
+        let mut sheets = 0;
+        let mut emit = |_: &[u8]| {
+            sheets += 1;
+            Ok(())
+        };
+        let r = super::visual_diff_documents(&old, &new, false, Some(&mut emit)).unwrap();
+        assert_eq!((r["unchanged"].clone(), r["changed"].as_array().unwrap().len()), (json!(35), 25), "{r}");
+        assert_eq!(r["ambiguous"], json!([{"name": "Twin", "old": 2, "new": 2}]), "{r}");
+        assert!(sheets > 1, "25 changed frames need a second sheet");
+        let keyed = super::visual_diff_documents(&old, &new, true, None).unwrap();
+        assert_eq!(keyed["unkeyed"], json!({"old": 62, "new": 62}), "{keyed}");
     }
 
     #[test]

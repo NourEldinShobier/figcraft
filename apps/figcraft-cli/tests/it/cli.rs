@@ -487,3 +487,89 @@ fn the_mcp_server_exits_when_its_client_closes_stdin() {
     };
     assert!(status.success(), "{status}");
 }
+
+#[test]
+fn run_check_continue_timings_and_several_nodes() {
+    let dir = std::env::temp_dir().join(format!("figcraft-cli-req3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.figcraft");
+    let good = dir.join("good.json");
+    std::fs::write(
+        &good,
+        r#"[{"command":"node.create","params":{"type":"frame","name":"A","key":"screen/a","width":10,"height":10}},
+            {"command":"node.create","params":{"type":"frame","name":"B","width":10,"height":10}},
+            {"command":"node.create","params":{"type":"frame","name":"B","width":10,"height":10}}]"#,
+    )
+    .unwrap();
+    let out = bin().arg("run").arg(&good).arg("--out").arg(&file).arg("--timings").output().unwrap();
+    assert!(out.status.success());
+    let last: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(last["timings"]["commands"]["node.create"]["count"], 3);
+
+    let bad = dir.join("bad.json");
+    std::fs::write(
+        &bad,
+        r#"[{"command":"no.such"},
+            {"command":"node.create","params":{"type":"frame","widht":1},"as":"x"},
+            {"command":"node.set","params":{"ids":[{"$ref":"later"}],"props":{}}},
+            {"command":"node.create","params":{"type":"frame","name":"C","width":10,"height":10}},
+            {"command":"node.set","params":{"ids":[{"$ref":"x"}],"props":{"name":"D"}}}]"#,
+    )
+    .unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let out = bin().arg("run").arg(&bad).arg("--check").arg("--in").arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 3);
+
+    let run = |target: &std::path::Path| {
+        bin().arg("run").arg(&bad).args(["--on-error", "continue", "--in-place", "--in"]).arg(&file).arg("--out").arg(target).output().unwrap()
+    };
+    let out = run(&file);
+    assert_eq!(out.status.code(), Some(1));
+    let lines = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(lines.contains(r#""skipped":true"#), "{lines}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    let shots = dir.join("shots");
+    let export = |nodes: &[&str]| {
+        let mut c = bin();
+        c.arg("export").arg(&file).arg("--out").arg(&shots).args(["--naming", "{key}.{ext}", "--no-system-fonts"]);
+        for n in nodes {
+            c.args(["--node", n]);
+        }
+        c.output().unwrap()
+    };
+    let out = export(&["A"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(shots.join("screen").join("a.png").is_file());
+    assert!(String::from_utf8_lossy(&export(&["B"]).stderr).contains("names 2 layers"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn visual_diff_lists_exactly_the_one_changed_frame() {
+    use figcraft_doc::color::{Color, Paint};
+    use figcraft_doc::{Document, NodeKind};
+    let d = tmp("visual-diff");
+    let mut doc = Document::new("Two frames");
+    let page = doc.first_page().unwrap();
+    let a = doc.create(page, NodeKind::Frame, "A", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let b = doc.create(page, NodeKind::Frame, "B", 60.0, 0.0, 40.0, 40.0).unwrap();
+    for f in [a, b] {
+        doc.node_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    }
+    let (old, new, sheet) = (d.join("old.figcraft"), d.join("new.figcraft"), d.join("changed.png"));
+    std::fs::write(&old, figcraft_format::save_bytes(&doc, None).unwrap()).unwrap();
+    doc.node_mut(b).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    std::fs::write(&new, figcraft_format::save_bytes(&doc, None).unwrap()).unwrap();
+    let out = bin().arg("visual-diff").arg(&old).arg(&new).args(["--match", "name", "--sheet"]).arg(&sheet).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["unchanged"], 1, "{r}");
+    let changed: Vec<_> = r["changed"].as_array().unwrap().iter().map(|c| c["name"].clone()).collect();
+    assert_eq!(changed, ["B"], "{r}");
+    assert_eq!((r["added"].clone(), r["removed"].clone()), (serde_json::json!([]), serde_json::json!([])), "{r}");
+    assert!(sheet.is_file());
+    let _ = std::fs::remove_dir_all(d);
+}

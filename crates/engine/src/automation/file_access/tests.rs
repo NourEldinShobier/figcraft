@@ -797,3 +797,42 @@ fn stamps_detect_same_size_atomic_replacements_with_identical_timestamps() {
         assert!(super::stamp(f.p("outside/secret.txt")).unwrap_err().to_string().contains("automation path rejected"));
     });
 }
+
+/// A file open in a clean tab may be read again from outside the folders; nothing else may.
+#[test]
+fn an_open_clean_file_outside_the_roots_may_be_read_again_and_no_other() {
+    let dir = std::env::temp_dir().join(format!("figcraft-reread-{}", std::process::id()));
+    let inside = dir.join("in");
+    std::fs::create_dir_all(&inside).unwrap();
+    let open = dir.join("open.figcraft").to_string_lossy().into_owned();
+    let other = dir.join("other.figcraft").to_string_lossy().into_owned();
+    let mut s = crate::Session::new();
+    s.execute("file.save", &serde_json::json!({"path": other})).unwrap();
+    s.execute("file.save", &serde_json::json!({"path": open})).unwrap();
+    let id = s.ds().unwrap().uid;
+    let roots = std::sync::Arc::new(super::Roots::new(&[inside.to_string_lossy().into_owned()], &[]).unwrap());
+    super::confined(Some(&roots), || {
+        let reload = |s: &mut crate::Session, p: &str| s.execute("file.open", &serde_json::json!({"path": p, "reload": true}));
+        assert_eq!(reload(&mut s, &open).unwrap()["reloaded"], serde_json::json!(true));
+        s.execute("file.revert", &serde_json::json!({})).unwrap();
+        let e = reload(&mut s, &other).unwrap_err().to_string();
+        assert!(e.contains("outside the folders that may be read"), "{e}");
+        assert!(e.contains("Preferences > AI agents") && e.contains("agent folders"), "{e}");
+        let e = s.execute("file.open", &serde_json::json!({"path": open})).unwrap_err().to_string();
+        assert!(e.contains("outside the folders"), "{e}");
+        assert!(!super::allowed(&open, super::Access::Read), "nothing stays widened");
+        s.execute("shape.rectangle", &serde_json::json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let e = reload(&mut s, &open).unwrap_err().to_string();
+        assert!(e.contains("outside the folders"), "{e}");
+        assert!(s.execute("file.revert", &serde_json::json!({})).is_err(), "a changed tab is not reverted from outside");
+    });
+    // The path of a closed file is told only to a caller that may read it.
+    let now = s.ds().unwrap().uid;
+    assert!(now != 0 && id != 0);
+    s.execute("file.close", &serde_json::json!({"force": true})).unwrap();
+    let told = s.document_uid(&serde_json::json!(now)).unwrap_err().to_string();
+    assert!(told.contains("was closed") && told.contains("open.figcraft"), "{told}");
+    let kept = super::confined(Some(&roots), || s.document_uid(&serde_json::json!(now))).unwrap_err().to_string();
+    assert!(kept.contains("was closed") && !kept.contains("open.figcraft"), "{kept}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

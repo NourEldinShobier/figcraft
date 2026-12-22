@@ -193,7 +193,7 @@ pub struct Session {
     /// apart for undo and for who owns an open file. `None`: the label is `agent`.
     pub(crate) agent_session: Option<String>,
     /// The last files closed, newest last, with who closed them: a later call that names one says so.
-    pub(crate) closed_docs: std::collections::VecDeque<(u64, String)>,
+    pub(crate) closed_docs: std::collections::VecDeque<(u64, String, Option<String>)>,
     /// The owner label (`as`) of the call that is running: who edits a layer locked by an owner.
     pub(crate) actor: String,
     /// Whether a dry run or a preview is executing: what it does is rolled back, so a command that

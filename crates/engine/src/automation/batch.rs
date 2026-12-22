@@ -125,7 +125,8 @@ impl BatchScope {
         self.results.push(result);
     }
 
-    pub(crate) fn push_failed(&mut self) {
+    /// The next step did not apply: references to it fail.
+    pub fn push_failed(&mut self) {
         // Keep positions even after a failure; a successful null result is not a failed step.
         self.failed.insert(self.next_step());
         self.results.push(Value::Null);

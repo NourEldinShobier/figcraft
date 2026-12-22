@@ -267,6 +267,21 @@ impl Session {
         .map_err(EngineError::batch_rolled_back)
     }
 
+    /// [`Session::batch_step`] for a run that goes on after a failure: a failed step is rolled back
+    /// alone and keeps its place in `scope`, so references to it fail.
+    pub fn batch_step_isolated(&mut self, scope: &mut BatchScope, cmd: &str, params: &Value) -> Result<()> {
+        match self.checkpointed(None, |s| s.execute_batch_step(scope, cmd, params)) {
+            Ok(v) => {
+                scope.push(v);
+                Ok(())
+            }
+            Err(e) => {
+                scope.push_failed();
+                Err(e)
+            }
+        }
+    }
+
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;

@@ -875,3 +875,36 @@ fn a_command_without_auto_saves_to_skip_is_passed_on_without_a_copy() {
         assert!(matches!(params, std::borrow::Cow::Borrowed(p) if std::ptr::eq(p, &big)), "{id} runs on the caller's own params");
     }
 }
+
+/// Auto-save never replaces a newer file on disk; it then stops retrying, and keeping one's own
+/// changes writes a copy.
+#[test]
+fn auto_save_leaves_a_newer_file_on_disk_alone() {
+    let (mut h, dir, _gate) = auto_save_due("newer");
+    let path = dir.join("auto.figcraft");
+    let mut theirs = std::fs::read(&path).unwrap();
+    theirs.extend_from_slice(b"newer");
+    std::fs::write(&path, &theirs).unwrap();
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    start_auto_save(&mut h);
+    let start = Instant::now();
+    while !h.app.session.ds().unwrap().has_disk_conflict() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the conflict is noticed");
+        h.time += crate::AUTO_SAVE_SECS + 1.0;
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..3 {
+        h.time += crate::clock::AUTO_SAVE_RETRY_SECS + 1.0;
+        h.frame(vec![]);
+        assert!(h.app.ui.auto_saving.is_empty(), "no retry while the conflict stands");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "the newer file is untouched");
+    std::fs::write(dir.join("auto copy.figcraft"), b"taken").unwrap();
+    h.app.keep_as_copy();
+    assert!(!h.app.session.ds().unwrap().has_disk_conflict());
+    assert!(right_edge(&dir.join("auto copy 2.figcraft")) >= 540.0, "the copy has the edit");
+    assert_eq!(std::fs::read(dir.join("auto copy.figcraft")).unwrap(), b"taken");
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(&dir);
+}

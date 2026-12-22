@@ -3,6 +3,9 @@ use super::{
     PickFuture, Picked, Poll, RepaintWaker, Services, TaskContext, Value, Waker, dialogs, i18n, json, repaint_in, windows,
 };
 use crate::Delivery;
+use crate::i18n::tr;
+use crate::theme::{Tokens, regular};
+use crate::widgets;
 use figcraft_engine::cmd::file::FileSnapshot;
 
 impl FigApp {
@@ -337,6 +340,7 @@ impl FigApp {
                 && d.path.as_deref().is_some_and(|p| d.images_lost_saving_to(p).is_none())
                 && d.branch_of.is_none()
                 && d.preview.is_none()
+                && !d.has_disk_conflict()
                 && d.is_dirty()
                 && !saving.iter().any(|(uid, _)| *uid == d.uid)
         };
@@ -447,7 +451,7 @@ impl FigApp {
         // A written file whose font record may be incomplete says so, as a Save does (#1025).
         let mut incomplete = None;
         let done: Vec<_> = self.ui.auto_saving.extract_if(.., |(_, h)| wait || h.is_finished()).collect();
-        for (_, h) in done {
+        for (uid, h) in done {
             let saved = match h.join() {
                 Ok((snapshot, Ok(stamp))) => {
                     let result = snapshot.with_font_warning(json!({}));
@@ -460,13 +464,76 @@ impl FigApp {
                 Err(_) => Err("the file couldn't be saved".to_string()),
             };
             if let Err(e) = saved {
-                failed.get_or_insert(e);
+                // A newer file on disk is for the banner to settle, not for a retry and a toast.
+                let active = self.session.ds().ok().map(|d| d.uid);
+                let conflicted = self.session.docs.iter_mut().find(|d| d.uid == uid).and_then(|d| d.note_disk_conflict().then(|| d.doc.name.clone()));
+                match conflicted {
+                    Some(name) => {
+                        // A tab not shown has no banner yet: say it once.
+                        if active != Some(uid) {
+                            self.toast(i18n::trf(
+                                "{name} changed on disk, so it wasn't saved automatically. Open its tab to choose.",
+                                &[("name", &name)],
+                            ));
+                        }
+                    }
+                    None => {
+                        failed.get_or_insert(e);
+                    }
+                }
             }
         }
         if let Some(result) = incomplete {
             self.toast_saved(&result);
         }
         failed
+    }
+
+    /// While the shown file changed on disk under unsaved changes: reload it, or keep these
+    /// changes in a copy.
+    pub(crate) fn disk_conflict_banner(&mut self, ctx: &egui::Context, canvas: egui::Rect) {
+        // The tab whose Reload was clicked and waits for the confirmation.
+        let asked = egui::Id::unique("disk_conflict_asked");
+        let Some(uid) = self.session.ds().ok().filter(|d| d.has_disk_conflict()).map(|d| d.uid) else {
+            ctx.data_mut(|d| d.remove_temp::<u64>(asked));
+            return;
+        };
+        let confirming = ctx.data(|d| d.get_temp(asked)) == Some(uid);
+        let t = Tokens::get(ctx);
+        let (first, second) = widgets::canvas_banner(ctx, egui::Id::unique("disk_conflict"), canvas, |ui| {
+            let (question, first, second) = if confirming {
+                (tr("Discard your unsaved changes?"), tr("Cancel"), tr("Discard and reload"))
+            } else {
+                (tr("Changed on disk"), tr("Reload"), tr("Keep mine as a copy"))
+            };
+            ui.label(egui::RichText::new(question).font(regular(11.0)).color(t.text));
+            (widgets::button(ui, first, false, true).clicked(), widgets::button(ui, second, true, true).clicked())
+        });
+        if confirming && (first || second) {
+            ctx.data_mut(|d| d.remove_temp::<u64>(asked));
+            if second {
+                self.run("file.revert", json!({}));
+            }
+        } else if first {
+            ctx.data_mut(|d| d.insert_temp(asked, uid));
+            ctx.request_repaint();
+        } else if second {
+            self.keep_as_copy();
+        }
+    }
+
+    /// Save the shown document under a new name beside its file, replacing nothing.
+    pub(crate) fn keep_as_copy(&mut self) {
+        let Some(path) = self.session.ds().ok().and_then(|d| d.path.clone()) else { return };
+        let path = Path::new(&path);
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let free = (1..1000u32)
+            .map(|n| if n == 1 { format!("{stem} copy.figcraft") } else { format!("{stem} copy {n}.figcraft") })
+            .map(|name| path.with_file_name(name))
+            .find(|p| !figcraft_engine::file_access::exists(p));
+        if let Some(copy) = free {
+            self.run("file.saveAs", json!({"path": copy.to_string_lossy()}));
+        }
     }
 }
 

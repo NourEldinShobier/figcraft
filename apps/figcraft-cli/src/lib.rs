@@ -97,6 +97,9 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     match cli.command {
         Command::Info(a) => confined(&a.roots, || files::info(&a.file, a.json, io)),
         Command::Diff(a) => confined(&a.roots, || diff::diff(&a.a, &a.b, a.json, io)),
+        Command::VisualDiff(a) => {
+            confined(&a.roots, || files::visual_diff(&a.old, &a.new, a.matching == args::FrameMatch::Key, a.sheet.as_deref(), io))
+        }
         Command::Export(a) => {
             let target = files::Target {
                 print: a.print(),
@@ -105,6 +108,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 format: a.format,
                 page: a.page,
                 node: a.node,
+                naming: a.naming,
                 strict: a.strict,
                 layout: a.layout,
             };
@@ -112,7 +116,10 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         }
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
-        Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
+        Command::Run(a) => confined(&a.roots, || {
+            let options = files::RunOptions { check: a.check, keep_going: a.on_error == "continue", timings: a.timings };
+            files::run_script_with(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, options, io)
+        }),
         Command::Commands(a) => {
             commands(a.json, a.filter.as_deref(), io);
             Ok(0)
@@ -301,6 +308,9 @@ fn check(command: &Command) -> CliResult<()> {
         Err(CliError::Usage(format!("--strict checks {formats}, the formats that report what they leave out; {what} isn't one of them")))
     };
     match command {
+        Command::VisualDiff(a) if a.sheet.as_deref().is_some_and(|s| same_file(s, &a.old) || same_file(s, &a.new)) => {
+            return Err(CliError::Usage("--sheet is one of the inputs: choose another file".into()));
+        }
         Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
             return unchecked(&format!("--out {}", a.out), "fig, penpot and xml exports");
         }

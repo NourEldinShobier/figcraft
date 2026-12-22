@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportMany",
             "Export layers in several formats and scales",
-            "{ids? (default the selection, else every top-level layer of the page; each layer is exported on its own), formats? (list of png|jpg|webp|svg|pdf|xml; default [png]), scales? (list of numbers; default [1]; ignored by svg, pdf and xml), naming? (template with {name}, {id}, {scale}, {format}, {ext}; default `{name}@{scale}x.{ext}` for raster with several scales, else `{name}.{ext}`; `/` in a layer name or the template makes folders; repeats get \" 2\"), flatten? (true: `/` in layer names becomes `_`, so no folders), dir? (folder to write into; else the files come back as base64 in `data`, keyed by name), iconPreset? (true: SVGs as icons: transforms baked, no needless groups or clips, 3 decimals, the layer's box as view box), currentColor? (with iconPreset: true = the icon's only colour, or a hex colour, becomes `currentColor`), svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, contentsOnly?, includeBoundingBox?, bleed?, cropMarks?, bleedMarks?, cmyk?, vdCompat?}  no per-layer export settings needed. Returns {files: [{name, id, format, scale, bytes, path? , warnings? (XML)}], data? ({name: base64})}",
+            "{ids? (default the selection, else every top-level layer of the page; each layer is exported on its own), formats? (list of png|jpg|webp|svg|pdf|xml; default [png]), scales? (list of numbers; default [1]; ignored by svg, pdf and xml), naming? (template with {name}, {key} (the layer's key, else its name), {id}, {scale}, {format}, {ext}; default `{name}@{scale}x.{ext}` for raster with several scales, else `{name}.{ext}`; `/` in a layer name or the template makes folders; repeats get \" 2\"), flatten? (true: `/` in layer names becomes `_`, so no folders), dir? (folder to write into; else the files come back as base64 in `data`, keyed by name), skipUnchanged? (with dir: a file already holding the same bytes is not rewritten; its entry says unchanged), iconPreset? (true: SVGs as icons: transforms baked, no needless groups or clips, 3 decimals, the layer's box as view box), currentColor? (with iconPreset: true = the icon's only colour, or a hex colour, becomes `currentColor`), svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, contentsOnly?, includeBoundingBox?, bleed?, cropMarks?, bleedMarks?, cmyk?, vdCompat?}  no per-layer export settings needed. Returns {files: [{name, id, format, scale, bytes, path? , warnings? (XML)}], data? ({name: base64})}",
             false,
             export_many
         ),
@@ -543,7 +543,8 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
-    s.closed_docs.push_back((uid, me.unwrap_or_else(|| crate::session::USER.to_string())));
+    let path = ds.path.clone();
+    s.closed_docs.push_back((uid, me.unwrap_or_else(|| crate::session::USER.to_string()), path));
     if s.closed_docs.len() > CLOSED_LOG {
         s.closed_docs.pop_front();
     }
