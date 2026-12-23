@@ -64,6 +64,15 @@ fn opening_a_fig_at_startup_shows_the_import_report() {
 
     let mut app = FigApp::new(Session::empty(), Box::new(NoServices));
     super::open_startup_files(&mut app, &[path.to_string_lossy().into_owned()]);
+    // The file is read and decoded on a worker: frames until it has landed.
+    let ctx = egui::Context::default();
+    for _ in 0..4000 {
+        ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+        if app.session.ds().is_ok() && app.ui.pending_opens.is_empty() && app.ui.import_report.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     std::fs::remove_file(path).unwrap();
 
     let state = app.session.ds().expect("the startup file opened");

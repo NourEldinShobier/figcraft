@@ -338,7 +338,7 @@ fn restore_stroke(n: &mut Node, original: &Value) -> bool {
     let sp = &mut o.stroke;
     sp.weight = sp.weight.clamp(0.0, props::MAX_SIZE);
     sp.width_profile = sp.width_profile.take().map(|p| p.sanitized());
-    sp.brush = sp.brush.take().map(|b| b.sanitized());
+    sp.brush = sp.brush.take().map(|b| Box::new(b.sanitized()));
     sp.dashes.truncate(64);
     o.fills.truncate(64);
     o.strokes.truncate(64);
@@ -517,7 +517,7 @@ impl<'a> Ctx<'a> {
         if let Some(s) = proto::page_settings(c)
             && let Some(NodeKind::Page { prototype, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
         {
-            *prototype = s;
+            **prototype = s;
         }
         for f in list(c, "flowStartingPoints") {
             if let Some(start) = text(f, "nodeId") {

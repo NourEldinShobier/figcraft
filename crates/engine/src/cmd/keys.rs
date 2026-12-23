@@ -1,7 +1,6 @@
 //! Layer keys (see `figcraft_doc::key`): set and clear them, resolve `{"key": "icon/folder"}` to a
 //! layer id in any command's id parameters, and keep them unique per document.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use figcraft_doc::key::key_problem;
@@ -129,14 +128,9 @@ pub(crate) fn enforce_unique(cmd: &str, doc: &mut Arc<Document>, before: &Docume
     if changed.is_empty() {
         return Ok(());
     }
-    let mut count: HashMap<&str, usize> = HashMap::new();
-    for n in doc.nodes() {
-        if let Some(k) = n.key() {
-            *count.entry(k).or_default() += 1;
-        }
-    }
+    // The key index answers who else holds a key without a scan of the document.
     let clashing: Vec<NodeId> =
-        changed.into_iter().filter(|id| doc.node(*id).and_then(|n| n.key()).is_some_and(|k| count.get(k).copied().unwrap_or(0) > 1)).collect();
+        changed.into_iter().filter(|id| doc.node(*id).and_then(|n| n.key()).is_some_and(|k| doc.key_holders(k).len() > 1)).collect();
     for id in clashing {
         if before.contains(id) {
             let k = doc.node(id).and_then(|n| n.key()).unwrap_or_default().to_string();
@@ -177,6 +171,10 @@ pub fn specs() -> Vec<CommandSpec> {
         }
     )]
 }
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod keys_tests;
 
 #[cfg(test)]
 mod tests {

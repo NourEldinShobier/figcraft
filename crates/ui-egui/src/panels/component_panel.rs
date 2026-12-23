@@ -92,19 +92,22 @@ fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str) 
 }
 
 /// Local components (and component sets, not their variants), for swap menus: (id, label), page
-/// by page. Listed once per document revision (a file with thousands of layers isn't walked every
+/// by page. Listed once per document version (a file with thousands of layers isn't walked every
 /// frame).
 pub(crate) fn local_components(app: &FigApp, ui: &Ui, doc: &Document) -> std::sync::Arc<Vec<(NodeId, String)>> {
-    type Cached = ((u64, u64), std::sync::Arc<Vec<(NodeId, String)>>);
-    let key = app.session.ds().map(|d| (d.uid, d.revision)).unwrap_or_default();
+    // Keyed by the document version itself (held weakly: its address can't be reused, and a closed
+    // file is not kept alive):
+    // panning and selecting bump the revision of an unchanged document.
+    type Cached = (std::sync::Weak<Document>, std::sync::Arc<Vec<(NodeId, String)>>);
+    let Ok(ds) = app.session.ds() else { return std::sync::Arc::new(list_components(doc)) };
     let id = Id::unique("component_panel_local_components");
-    if let Some((k, list)) = ui.data(|d| d.get_temp::<Cached>(id))
-        && k == key
+    if let Some((d, list)) = ui.data(|d| d.get_temp::<Cached>(id))
+        && std::ptr::eq(d.as_ptr(), std::sync::Arc::as_ptr(&ds.doc))
     {
         return list;
     }
     let list = std::sync::Arc::new(list_components(doc));
-    ui.data_mut(|d| d.insert_temp::<Cached>(id, (key, list.clone())));
+    ui.data_mut(|d| d.insert_temp::<Cached>(id, (std::sync::Arc::downgrade(&ds.doc), list.clone())));
     list
 }
 

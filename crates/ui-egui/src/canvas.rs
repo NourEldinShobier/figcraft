@@ -24,7 +24,7 @@ mod outline;
 pub(crate) mod overlays;
 mod render;
 mod rulers;
-mod search_hits;
+pub(crate) mod search_hits;
 
 #[cfg(test)]
 use builder::clean_poly;

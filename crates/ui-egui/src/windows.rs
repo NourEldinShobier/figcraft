@@ -76,9 +76,34 @@ pub struct Windows {
     /// can never accept pixels from the new one.
     presented: std::collections::HashMap<u64, (u64, u64)>,
     presentation_generation: u64,
+    /// The open files' uids in tab order, as the last frame began: a file replaced in its tab
+    /// (`file.revert` makes a new uid on purpose) is told from one closed by comparing with this.
+    tabs: Vec<u64>,
 }
 
 impl Windows {
+    /// A tab whose file was replaced since the last frame (same place, a uid that is new) belongs to
+    /// the windows that held the old one, so a revert run by an agent doesn't close its window.
+    fn follow_replaced(&mut self, now: &[u64]) {
+        let before = std::mem::replace(&mut self.tabs, now.to_vec());
+        if before.len() != now.len() {
+            return;
+        }
+        for (old, new) in before.iter().zip(now) {
+            if old == new || now.contains(old) || before.contains(new) {
+                continue;
+            }
+            for w in &mut self.list {
+                for u in w.docs.iter_mut().chain(w.active.iter_mut()).filter(|u| **u == *old) {
+                    *u = *new;
+                }
+            }
+            if self.main_active == Some(*old) {
+                self.main_active = Some(*new);
+            }
+        }
+    }
+
     /// The window holding open file `uid` (0: the main window).
     pub fn of(&self, uid: u64) -> u64 {
         self.list.iter().find(|w| w.docs.contains(&uid)).map_or(0, |w| w.id)
@@ -762,6 +787,12 @@ fn save_then_close(app: &mut FigApp, ctx: &Context) {
 pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
     app.windows.current = 0;
     app.windows.main.track(ctx);
+    let tabs: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
+    // A file closed (or replaced): what the panels kept of it goes, so it isn't held in memory.
+    if app.windows.tabs.iter().any(|u| !tabs.contains(u)) {
+        crate::assets_panel::forget(ctx);
+    }
+    app.windows.follow_replaced(&tabs);
     crate::restore::begin(app, ctx);
     for id in std::mem::take(&mut app.windows.closing) {
         if id == 0 && app.windows.list.is_empty() {

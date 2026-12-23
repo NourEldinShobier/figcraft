@@ -487,8 +487,8 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         if let Some(t) = tab_of(s, main_uid, &id).and_then(|t| s.docs.get_mut(t)) {
             show(t, doc.clone());
             // Undo can't step back past the new base: that would undo main's changes on the branch.
-            t.history.undo.clear();
-            t.history.redo.clear();
+            t.history.cut_undo(0);
+            t.history.clear_redo();
         }
         if let Some(b) = s.docs.get_mut(mi).and_then(|m| m.branches_mut().get_mut(bi)) {
             b.base = main.clone();

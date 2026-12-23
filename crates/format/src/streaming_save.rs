@@ -14,6 +14,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use figcraft_doc::{Document, ImageData, ImageLoader};
 
@@ -89,6 +90,34 @@ fn is_same_dest(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A staging file untouched this long belongs to a save that died.
+const STALE_STAGING_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether `name` is exactly `.figcraft-tmp-<process id>-<counter>` of a process other than this one.
+fn is_foreign_staging_name(name: &str) -> bool {
+    let Some((pid, n)) = name.strip_prefix(".figcraft-tmp-").and_then(|rest| rest.split_once('-')) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid) && digits(n) && pid.parse::<u32>().is_ok_and(|pid| pid != std::process::id())
+}
+
+/// Delete the staging files of other processes in `dir` that were last modified over `max_age`
+/// ago (left by a crash). Failures are ignored.
+fn remove_stale_staging(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Some(cutoff) = SystemTime::now().checked_sub(max_age) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(is_foreign_staging_name) {
+            continue;
+        }
+        let stale = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).is_some_and(|modified| modified < cutoff);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Create an exclusive uniquely named sibling staging file in the same directory as `path`
 /// using a short independent name so long destination filenames never exceed `NAME_MAX`.
 fn create_staging(path: &Path) -> std::io::Result<(PathBuf, File)> {
@@ -124,6 +153,7 @@ pub fn save_file_with_history<Held>(
     extra_stores: &[Arc<dyn ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held, FormatError>,
 ) -> Result<u64, FormatError> {
+    remove_stale_staging(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), STALE_STAGING_AGE);
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
@@ -131,6 +161,8 @@ pub fn save_file_with_history<Held>(
         let mut buf = z.finish().map_err(io_err)?;
         buf.flush().map_err(io_err)?;
         let file = buf.into_inner().map_err(|e| io_err(e.into_error()))?;
+        // Synced before the rename, so a power cut leaves the old file or the whole new one.
+        file.sync_all().map_err(io_err)?;
         let len = file.metadata().map_err(io_err)?.len();
         drop(file);
         Ok(len)
@@ -174,4 +206,38 @@ pub fn save_file_with_history<Held>(
         return Err(FormatError::Io(format!("{}: {e}", path.display())));
     }
     Ok(written_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_staging_files_of_other_processes_are_removed_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("figcraft-stale-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = std::process::id().wrapping_add(1);
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        let make = |name: String, modified: SystemTime| {
+            let file = File::create(dir.join(&name)).unwrap();
+            file.set_modified(modified).unwrap();
+            name
+        };
+        let stale = make(format!(".figcraft-tmp-{other}-3"), old);
+        let fresh = make(format!(".figcraft-tmp-{other}-4"), SystemTime::now());
+        let own = make(format!(".figcraft-tmp-{}-5", std::process::id()), old);
+        let lookalikes =
+            [make(format!(".figcraft-tmp-{other}-x"), old), make(format!("notes.figcraft-tmp-{other}-6"), old), make("doc.figcraft".into(), old)];
+
+        remove_stale_staging(&dir, STALE_STAGING_AGE);
+
+        assert!(!dir.join(&stale).exists(), "an old staging file of another process is removed");
+        assert!(dir.join(&fresh).exists(), "a recent one may belong to a save still running");
+        assert!(dir.join(&own).exists(), "this process's own staging file stays");
+        for name in &lookalikes {
+            assert!(dir.join(name).exists(), "{name} doesn't match the staging name");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

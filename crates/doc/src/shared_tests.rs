@@ -10,8 +10,33 @@ fn node_kind_stays_compact_with_shared_text_and_vector_payloads() {
     // Before wrapping TextData (352 B) and VectorNetwork (72 B) in Shared<T>, NodeKind was 352 B
     // and Node was 1608 B. Node then sat at 1400 B; keyframe animation added `motion` (two empty
     // `Vec`s, 48 B, kept inline so a layer without animation allocates nothing).
-    assert!(size_of::<NodeKind>() <= 144, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
-    assert!(size_of::<Node>() <= 1448, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    // Boxing the Page's PrototypeSettings (every node paid for it) took NodeKind from 144 B to 72 or 80 B
+    // (the Component variant is now the largest), and boxing the stroke's brush took 56 B off every
+    // `StrokeProps`; so Node is at most 1448 - 56 - 56 = 1336 B.
+    assert!(size_of::<NodeKind>() <= 80, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
+    assert!(size_of::<Node>() <= 1336, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+}
+
+#[test]
+fn a_loaded_node_keeps_no_spare_vec_capacity() {
+    let mut n = Node::new(NodeId(1), NodeKind::Frame, "f", 10.0, 10.0);
+    n.strokes.push(figcraft_color::Paint::solid(figcraft_color::Color::BLACK));
+    let json = serde_json::to_string(&n).unwrap();
+    let back: NodeArc = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.fills.capacity(), back.fills.len());
+    assert_eq!(back.strokes.capacity(), back.strokes.len());
+    assert!(!back.fills.is_empty() && !back.strokes.is_empty());
+    assert_eq!(*back.0, n, "shrinking changes no value");
+}
+
+#[test]
+fn a_stroke_with_a_brush_round_trips_to_the_same_json() {
+    let s = crate::props::StrokeProps { brush: Some(Box::new(crate::props::Brush::new("dots"))), ..Default::default() };
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(json["brush"]["preset"], "dots", "the brush stays a plain object in the JSON");
+    let back: crate::props::StrokeProps = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, s);
+    assert_eq!(serde_json::to_value(&back).unwrap(), json);
 }
 
 #[test]

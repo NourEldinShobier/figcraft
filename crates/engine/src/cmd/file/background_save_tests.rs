@@ -130,3 +130,41 @@ fn a_revert_while_a_save_is_written_keeps_the_file() {
 fn closing_without_saving_while_a_save_is_written_keeps_the_file() {
     discarded_while_written("close", "file.close", json!({"force": true}));
 }
+
+#[test]
+fn an_agent_save_onto_another_file_with_versions_needs_overwrite() {
+    let dest = file("agent-dest");
+    let mut owner = Session::new();
+    owner.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    owner.execute("file.saveVersion", &json!({"name": "keep me"})).unwrap();
+    owner.execute("file.saveAs", &json!({"path": dest})).unwrap();
+    assert!(figcraft_format::archive_has_history(std::path::Path::new(&dest)), "the destination holds a version");
+
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"width": 20, "height": 20})).unwrap();
+    let refused = s.execute_as(Some("agent"), "file.saveAs", &json!({"path": dest})).unwrap_err().to_string();
+    assert!(refused.contains("overwrite:true"), "{refused}");
+    assert!(figcraft_format::archive_has_history(std::path::Path::new(&dest)), "the refused save left the versions");
+
+    s.execute_as(Some("agent"), "file.saveAs", &json!({"path": dest, "overwrite": true})).unwrap();
+    assert!(!figcraft_format::archive_has_history(std::path::Path::new(&dest)), "overwrite:true replaces them");
+    let _ = std::fs::remove_file(&dest);
+}
+
+#[test]
+fn a_save_during_a_drag_writes_the_document_the_drag_started_from() {
+    let path = file("drag");
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let started = s.docs[0].doc.clone();
+    s.docs[0].interaction = Some(crate::doc_state::Interaction { label: "move".into(), doc: started.clone(), selection: Vec::new(), moved_by: None });
+    Arc::make_mut(&mut s.docs[0].doc).name = "uncommitted preview".into();
+
+    s.execute("file.save", &json!({})).unwrap();
+
+    let (saved, _) = figcraft_format::load_file(std::path::Path::new(&path)).unwrap();
+    assert_eq!(saved.name, started.name, "the preview is not in the file");
+    assert!(s.docs[0].is_dirty(), "the tab with the preview isn't marked saved");
+    let _ = std::fs::remove_file(&path);
+}

@@ -401,7 +401,7 @@ impl Session {
             // A group becomes one step at its end: its edits add to the step it already pushed,
             // so a long batch keeps one snapshot, not one per edit (#1099).
             if grouped && ds.history.group_step == Some(ds.history.undo.len()) {
-                ds.history.redo.clear();
+                ds.history.clear_redo();
                 return;
             }
             ds.push_undo(label, before, selection, page, &by);

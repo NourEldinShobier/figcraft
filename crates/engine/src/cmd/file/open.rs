@@ -137,6 +137,8 @@ pub struct Opened {
     retryable: bool,
     /// Made from `data`: there is no file to remember.
     from_data: bool,
+    /// The file's stamp before it was read: a different one later means the decode is stale.
+    read_at: Option<crate::library::Stamp>,
 }
 
 /// What a [`LoadJob`] made, errors included: `file.open` for the same path returns exactly it.
@@ -149,6 +151,11 @@ pub struct Preloaded {
 impl Preloaded {
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The file's stamp as the decode saw it (taken before reading); none when it failed.
+    pub fn stamp(&self) -> Option<crate::file_access::Stamp> {
+        self.result.as_ref().ok().and_then(|o| o.ds.on_disk.clone())
     }
 }
 
@@ -181,7 +188,7 @@ impl LoadJob {
         let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
         let summary = import_summary(&loaded.doc);
         let ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
-        Ok(Opened { path: name, ds, summary, issues: loaded.issues, message: None, warnings, retryable, from_data: true })
+        Ok(Opened { path: name, ds, summary, issues: loaded.issues, message: None, warnings, retryable, from_data: true, read_at: None })
     }
 
     fn decode(mut self) -> Result<Opened> {
@@ -207,8 +214,9 @@ impl LoadJob {
             .with_branches(loaded.branches)
             .with_images_left_in_file(&path, images_left_out)
             .with_versions_left_in_file(&path, versions_left_out);
+        let read_at = on_disk.clone();
         ds.on_disk = on_disk.filter(|_| native);
-        Ok(Opened { path, ds, summary, issues: loaded.issues, message, warnings, retryable, from_data: false })
+        Ok(Opened { path, ds, summary, issues: loaded.issues, message, warnings, retryable, from_data: false, read_at })
     }
 }
 
@@ -246,14 +254,51 @@ impl Session {
         self.preloaded.push(done);
     }
 
+    /// The tabs whose file another program replaced and that `file.refresh` would decode on the
+    /// calling thread: clean, not held by an edit in progress, not waiting out a failed attempt.
+    /// Run each ([`LoadJob::run`]) on a worker and hand it back through [`Session::preload`]; the
+    /// next `file.refresh` takes it instead of reading the file.
+    pub fn refresh_jobs(&self) -> Vec<(u64, LoadJob)> {
+        let now = web_time::Instant::now();
+        self.docs
+            .iter()
+            .filter_map(|ds| {
+                let (path, was) = (ds.path.as_ref()?, ds.on_disk.as_ref()?);
+                let stamp = crate::library::stat(path).ok().filter(|s| s != was)?;
+                let waiting = ds.refresh_failure.as_ref().is_some_and(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp) && f.retry_at > now);
+                let held = ds.is_dirty()
+                    || ds.branch_of.is_some()
+                    || ds.interaction.is_some()
+                    || ds.text_edit.is_some()
+                    || ds.text_preview.is_some()
+                    || ds.preview.is_some()
+                    || self.live_of(ds.uid).doc_uid.is_some()
+                    || self.docs.iter().any(|b| b.branch_of.as_ref().is_some_and(|(uid, _)| *uid == ds.uid));
+                let job = LoadJob { path: path.clone(), variables: None, higher: false, roots: crate::file_access::current(), data: None };
+                (!waiting && !held).then_some((ds.uid, job))
+            })
+            .collect()
+    }
+
     /// Forget what [`Session::preload`] kept for `path` and `file.open` didn't take.
     pub fn drop_preloaded(&mut self, path: &str) {
-        self.preloaded.retain(|p| p.path != path);
+        self.preloaded.retain(|p| p.from_data || !same_open_file(&p.path, path));
     }
 
     pub(crate) fn take_preloaded(&mut self, path: &str, from_data: bool) -> Option<Result<Opened>> {
-        let i = self.preloaded.iter().position(|p| p.path == path && p.from_data == from_data)?;
-        Some(self.preloaded.remove(i).result)
+        let i = self
+            .preloaded
+            .iter()
+            .position(|p| p.from_data == from_data && (if from_data { p.path == path } else { same_open_file(&p.path, path) }))?;
+        let result = self.preloaded.remove(i).result;
+        // A file that changed on disk since it was decoded is read again, never shown from the old decode.
+        if let Ok(o) = &result
+            && let Some(read) = &o.read_at
+            && crate::library::stat(&o.path).ok().as_ref() != Some(read)
+        {
+            return None;
+        }
+        Some(result)
     }
 }
 
@@ -288,32 +333,12 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         {
             (ds.owner, ds.user_touched) = (None, true);
         }
-        remember(s, &path);
-        let id = s.ds()?.uid;
-        let back = |s: &mut Session| {
-            if !activate && let Some(b) = previous.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
-                s.active = b;
-            }
-        };
-        let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
-        if !boolean(p, "reload").unwrap_or(false) {
-            back(s);
-            return Ok(if stale { json!({"index": i, "id": id, "stale": true}) } else { json!({"index": i, "id": id}) });
+        let result = reopen(s, p, &path, i);
+        // Every way out, errors included, leaves the person's tab in front when `activate` is false.
+        if !activate && let Some(b) = previous.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
+            s.active = b;
         }
-        if s.ds()?.is_dirty() {
-            return Err(EngineError::Disabled(
-                "file.open".into(),
-                "the open copy has unsaved changes: save them, or Revert to saved to drop them".into(),
-            ));
-        }
-        if s.live().doc_uid.is_some() {
-            return Err(EngineError::Disabled("file.open".into(), "leave the live session before reading the file again".into()));
-        }
-        revert(s)?;
-        // Reading it again makes a new document: the id is the one it has now.
-        let id = s.ds()?.uid;
-        back(s);
-        return Ok(json!({"index": i, "id": id, "reloaded": true}));
+        return result;
     }
     // Decoded already (on a worker) when the app asked for it ahead; else here.
     let opened = match s.take_preloaded(&path, false) {
@@ -321,6 +346,58 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         None => LoadJob { path, variables, higher: boolean(p, "higherFigLimits").unwrap_or(false), roots: None, data: None }.decode()?,
     };
     Ok(finish_open(s, opened, activate))
+}
+
+/// `file.open` of a file tab `i` has open, while that tab is the active one: report it (`stale`)
+/// or read it again (`reload`). The file only goes to the recent list once the checks pass.
+fn reopen(s: &mut Session, p: &Value, path: &str, i: usize) -> Result<Value> {
+    let id = s.ds()?.uid;
+    let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(path).ok().as_ref() != Some(read));
+    if !boolean(p, "reload").unwrap_or(false) {
+        remember(s, path);
+        return Ok(if stale { json!({"index": i, "id": id, "stale": true}) } else { json!({"index": i, "id": id}) });
+    }
+    if s.ds()?.is_dirty() {
+        return Err(EngineError::Disabled(
+            "file.open".into(),
+            "the open copy has unsaved changes: save them, or Revert to saved to drop them".into(),
+        ));
+    }
+    if s.live().doc_uid.is_some() {
+        return Err(EngineError::Disabled("file.open".into(), "leave the live session before reading the file again".into()));
+    }
+    revert(s)?;
+    remember(s, path);
+    // Reading it again makes a new document: the id is the one it has now.
+    let id = s.ds()?.uid;
+    Ok(json!({"index": i, "id": id, "reloaded": true}))
+}
+
+/// Carry what survives a replaced document into `new`, the tab's document read again from its file
+/// (`refresh`, `revert`). Per field:
+/// - `owner`, `user_touched`, `fence`: about who works in the tab and what an agent may touch, not
+///   about content: kept, so a reload never lets an agent out of its scope or out of ownership.
+/// - `id_lists`: kept for layers the new document still has (an id may now be another layer: lists
+///   are session shortcuts the agent re-checks, and empty ones are dropped).
+/// - `image_writes`: stamps of files FigCraft wrote; they only guard against overwriting another
+///   app's changes, so they stay valid.
+/// - `changesets` (a journal of the old content's edits) and `image_edits` (pending write-backs of
+///   images from the old document) are not carried: applying them would put stale changes or images
+///   onto the new content.
+fn carry_over(old: &DocState, new: &mut DocState) {
+    new.owner = old.owner.clone();
+    new.user_touched = old.user_touched;
+    new.fence = old.fence.clone();
+    new.image_writes = old.image_writes.clone();
+    let lists = old
+        .id_lists
+        .iter()
+        .filter_map(|(name, ids)| {
+            let kept: Vec<_> = ids.iter().copied().filter(|id| new.doc.node(*id).is_some()).collect();
+            (!kept.is_empty()).then(|| (name.clone(), kept))
+        })
+        .collect();
+    new.id_lists = lists;
 }
 
 /// Put a decoded file in a tab of its own.
@@ -371,9 +448,9 @@ pub struct RefreshFailure {
 
 /// Whether every stored version of a replacement can be read, branch versions included. Those the
 /// tab already holds byte for byte aren't inflated, so an unchanged history costs nothing.
-fn versions_intact(ds: &DocState, loaded: &figcraft_format::Loaded) -> bool {
+fn versions_intact(ds: &DocState, fresh: &DocState) -> bool {
     let held: Vec<_> = ds.versions.iter().chain(ds.branches.iter().flat_map(|b| &b.versions)).collect();
-    let mut read = loaded.versions.iter().chain(loaded.branches.iter().flat_map(|b| &b.versions));
+    let mut read = fresh.versions.iter().chain(fresh.branches.iter().flat_map(|b| &b.versions));
     read.all(|v| held.iter().any(|h| h.same_stored(v)) || v.verify().is_ok())
 }
 
@@ -394,6 +471,13 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     // Tabs whose auto-save is being written: the file's stamp moves under them before the app has
     // recorded it, so it is not another app's save, and they are looked at on the next refresh.
     let skip: Vec<u64> = p.get("skip").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    // Replacements the app decoded on a worker ahead of this call ([`Session::refresh_jobs`]).
+    let mut decoded = Vec::new();
+    for path in s.docs.iter().filter_map(|d| d.path.clone()).collect::<Vec<_>>() {
+        if let Some(done) = s.take_preloaded(&path, false) {
+            decoded.push((path, done));
+        }
+    }
     for i in 0..s.docs.len() {
         let Some(ds) = s.docs.get(i) else { continue };
         if skip.contains(&ds.uid) {
@@ -466,15 +550,33 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
         if automatic && previous.is_some_and(|f| f.retry_at > now) {
             continue;
         }
-        let loaded = match load_path(path, None).and_then(|(loaded, rest)| {
-            if !rest && loaded.issues.is_empty() && loaded.images_past_budget == 0 && versions_intact(ds, &loaded) {
-                Ok(loaded)
-            } else {
-                // An incomplete or damaged replacement must never become the saved baseline.
-                Err(EngineError::Other(format!("{} couldn't be refreshed: the replacement file is incomplete or damaged", file_stem(path))))
-            }
-        }) {
-            Ok(loaded) => loaded,
+        // An incomplete or damaged replacement must never become the saved baseline.
+        let damaged = || EngineError::Other(format!("{} couldn't be refreshed: the replacement file is incomplete or damaged", file_stem(path)));
+        // A worker's decode ([`Session::refresh_jobs`]) counts only when it read this very replacement.
+        let ahead = decoded.iter().position(|(file, r)| {
+            file == path
+                && match r {
+                    Ok(o) => o.ds.on_disk.as_ref() == Some(&stamp) && o.ds.path.as_ref() == Some(path),
+                    Err(_) => true,
+                }
+        });
+        let fresh = match ahead {
+            Some(k) => decoded.swap_remove(k).1.and_then(|o| {
+                if !o.warnings && o.issues.is_empty() && o.ds.images_lost_saving_to(path).is_none() { Ok(o.ds) } else { Err(damaged()) }
+            }),
+            None => load_path(path, None).and_then(|(loaded, rest)| {
+                if !rest && loaded.issues.is_empty() && loaded.images_past_budget == 0 {
+                    Ok(DocState::new(loaded.doc, Some(path.clone()))
+                        .with_versions(loaded.versions)
+                        .with_branches(loaded.branches)
+                        .with_versions_left_in_file(path, loaded.versions_past_budget))
+                } else {
+                    Err(damaged())
+                }
+            }),
+        };
+        let fresh = match fresh.and_then(|f| if versions_intact(ds, &f) { Ok(f) } else { Err(damaged()) }) {
+            Ok(fresh) => fresh,
             Err(e) => {
                 let message = e.to_string();
                 errors.push(message.clone());
@@ -487,10 +589,7 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             failures.push((i, None));
             continue;
         }
-        let mut replacement = DocState::new(loaded.doc, Some(path.clone()))
-            .with_versions(loaded.versions)
-            .with_branches(loaded.branches)
-            .with_versions_left_in_file(path, loaded.versions_past_budget);
+        let mut replacement = fresh;
         replacement.uid = ds.uid;
         replacement.revision = ds.revision.wrapping_add(1);
         replacement.view = ds.view.clone();
@@ -501,6 +600,7 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             replacement.page = ds.page;
         }
         replacement.selection = ds.selection.clone();
+        carry_over(ds, &mut replacement);
         replacement.clean_selection();
         replacement.on_disk = Some(stamp);
         refreshed.push(ds.uid);
@@ -537,6 +637,17 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
 pub(super) fn revert(s: &mut Session) -> Result<()> {
     let path = s.ds()?.path.clone().ok_or_else(|| EngineError::Disabled("file.revert".into(), "the file was never saved".into()))?;
+    // An agent never discards the user's unsaved edits: not on a tab the user worked on, nor on a
+    // dirty tab it didn't open itself.
+    if let Some(me) = s.caller_label() {
+        let ds = s.ds()?;
+        if ds.is_dirty() && (ds.user_touched || ds.owner.as_deref() != Some(me)) {
+            return Err(EngineError::Disabled(
+                "file.revert".into(),
+                "the tab has unsaved changes that are not the agent's: ask the user to revert, or run file.save first".into(),
+            ));
+        }
+    }
     // A clean tab's own file may be read again although it is outside the agent's folders.
     if !s.ds()?.is_dirty()
         && !crate::file_access::allowed(&path, crate::file_access::Access::Read)
@@ -553,13 +664,15 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
     if let Some(slot) = s.docs.get_mut(i) {
         // Reading the file again keeps the zoom and scroll position the person has.
         let view = slot.view.clone();
-        *slot = DocState::new(loaded.doc, Some(path.clone()))
+        let mut fresh = DocState::new(loaded.doc, Some(path.clone()))
             .with_versions(loaded.versions)
             .with_branches(loaded.branches)
             .with_images_left_in_file(&path, loaded.images_past_budget)
             .with_versions_left_in_file(&path, loaded.versions_past_budget);
-        slot.on_disk = on_disk;
-        slot.view = view;
+        fresh.on_disk = on_disk;
+        fresh.view = view;
+        carry_over(slot, &mut fresh);
+        *slot = fresh;
     }
     // Edits on its branch tabs are reverted too.
     crate::branches::close_tabs(s, uid, None);

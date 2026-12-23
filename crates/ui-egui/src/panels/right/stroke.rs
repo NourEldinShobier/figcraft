@@ -88,7 +88,8 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, preset: &str, col: 
     line.move_to((0.0, 0.0));
     line.line_to((f64::from(rect.width()), 0.0));
     let brush = Brush::new(preset);
-    let props = StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(brush.clone()), ..Default::default() };
+    let props =
+        StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(Box::new(brush.clone())), ..Default::default() };
     let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, &brush) else { return };
     for sub in figcraft_geom::split_subpaths(&out) {
         let mut pts = Vec::new();
@@ -408,7 +409,7 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
     let profile = common(doc, sel, |n| n.stroke.profile().cloned());
     if *brush {
-        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
+        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.as_deref().cloned()));
         width_profile_row(app, ui, &ids, profile);
         return;
     }

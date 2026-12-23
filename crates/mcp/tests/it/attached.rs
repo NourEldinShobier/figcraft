@@ -309,7 +309,9 @@ fn open_file_in_an_attached_app_opens_in_the_background_and_makes_the_file_the_t
     assert_eq!(opened["isError"], false, "{opened}");
     let out = text(&opened);
     assert_eq!(out["note"], "opened in the background as document 7; later calls act on it (pass `document` to act on another tab)");
-    assert_eq!(last_open()["params"], json!({"path": "screen.figcraft", "activate": false}));
+    // The app resolves a relative path against its own folder, so it gets this server's absolute one.
+    let absolute = std::path::absolute("screen.figcraft").unwrap().to_string_lossy().into_owned();
+    assert_eq!(last_open()["params"], json!({"path": absolute, "activate": false}));
     // The summary is read from the opened file, not from the tab in front.
     assert_eq!(requests().last().map(|(m, p)| (m.clone(), p["document"].clone())), Some(("document.inspect".to_string(), json!(7))));
     assert_eq!(text(&call(&mut s, "diagnostics", json!({})))["target"], 7);
@@ -335,6 +337,26 @@ fn open_file_in_an_attached_app_opens_in_the_background_and_makes_the_file_the_t
     assert_eq!(text(&call(&mut s, "use_document", json!({"document": null})))["target"], Value::Null);
     call(&mut s, "find_nodes", json!({"name": "Card"}));
     assert!(requests().last().unwrap().1.get("document").is_none());
+}
+
+#[test]
+fn relative_paths_reach_the_app_absolute_and_links_stay_as_they_are() {
+    let (port, log) = recording_app();
+    let mut s = Server::new(Box::new(attach(port)));
+    let sent = |command: &str| {
+        log.lock().unwrap().iter().rev().find(|(m, p)| m == "engine.execute" && p["command"] == command).map(|(_, p)| p["params"].clone()).unwrap()
+    };
+    let absolute = |p: &str| std::path::absolute(p).unwrap().to_string_lossy().into_owned();
+    call(&mut s, "export_many", json!({"dir": "out/assets"}));
+    assert_eq!(sent("file.exportMany")["dir"], absolute("out/assets"));
+    call(&mut s, "export", json!({"path": "out/a.png"}));
+    assert_eq!(sent("file.export")["path"], absolute("out/a.png"));
+    call(&mut s, "save_file", json!({"path": "work/a.figcraft"}));
+    assert_eq!(sent("file.save")["path"], absolute("work/a.figcraft"));
+    call(&mut s, "open_file", json!({"path": "https://example.com/a.figcraft"}));
+    assert_eq!(sent("file.open")["path"], "https://example.com/a.figcraft");
+    call(&mut s, "open_file", json!({"path": "figcraft://file/abc"}));
+    assert_eq!(sent("file.open")["path"], "figcraft://file/abc");
 }
 
 #[test]

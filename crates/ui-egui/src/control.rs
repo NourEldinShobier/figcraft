@@ -1673,7 +1673,23 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
                 app.finish_auto_saves();
             }
             let params = app.refresh_params(cmd, &params);
-            let r = in_document(app, p, |s| s.execute_as_in(agent, session, cmd, &params).map_err(|e| e.to_string()));
+            // `expectRev` (optional; older apps ignore it): the revision the caller last read, compared
+            // here, in the same turn as the command, so no edit can land between. The answer then
+            // carries the revision after the command: `{"$rev": n, "result": ...}`.
+            let expect = p.get("expectRev").and_then(Value::as_u64);
+            let r = in_document(app, p, |s| {
+                if let Some(want) = expect {
+                    let now = s.ds().map_err(|e| e.to_string())?.revision;
+                    if now != want {
+                        return Err(format!("stale: expected revision {want}, the document is at {now}"));
+                    }
+                }
+                let v = s.execute_as_in(agent, session, cmd, &params).map_err(|e| e.to_string())?;
+                match (expect, s.ds()) {
+                    (Some(_), Ok(d)) => Ok(json!({"$rev": d.revision, "result": v})),
+                    _ => Ok(v),
+                }
+            });
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
                 crate::tabs::pause_present(app);

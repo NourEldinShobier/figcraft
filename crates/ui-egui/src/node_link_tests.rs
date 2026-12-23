@@ -79,10 +79,29 @@ fn a_confirmed_link_opens_the_file_and_goes_to_the_layer() {
     let before = u.app.session.docs.len();
     let req = Request { link: id.link_in_file(&path), path: path.clone() };
     crate::pending_open::open_in_background(&mut u.app, &req.path);
-    u.app.ui.node_link.jump = Some(req);
+    u.app.ui.node_link.jump.push(req);
     u.settle_opens();
     u.frame(vec![]);
     assert_eq!(u.app.session.docs.len(), before + 1);
     assert_eq!(u.app.session.selection(), vec![id]);
-    assert!(u.app.ui.node_link.jump.is_none());
+    assert!(u.app.ui.node_link.jump.is_empty());
+}
+
+#[test]
+fn a_second_confirmed_link_keeps_the_first_jump_while_its_file_loads() {
+    let (a, b) = (Dir::new(), Dir::new());
+    let ((path_a, id_a), (path_b, id_b)) = (saved(&a), saved(&b));
+    let mut u = Ui::new(Session::new());
+    for (path, id) in [(&path_a, id_a), (&path_b, id_b)] {
+        crate::pending_open::open_in_background(&mut u.app, path);
+        u.app.ui.node_link.jump.push(Request { link: id.link_in_file(path), path: path.clone() });
+    }
+    assert_eq!(u.app.ui.node_link.jump.len(), 2, "the second link does not replace the first");
+    u.settle_opens();
+    u.frame(vec![]);
+    assert!(u.app.ui.node_link.jump.is_empty());
+    for (path, id) in [(&path_a, id_a), (&path_b, id_b)] {
+        let tab = u.app.session.docs.iter().find(|d| d.path.as_deref().is_some_and(|p| figcraft_engine::cmd::file::same_open_file(p, path)));
+        assert_eq!(tab.map(|d| d.selection.clone()), Some(vec![id]), "{path} is open and its link went to the layer");
+    }
 }

@@ -89,7 +89,7 @@ pub enum NodeKind {
         #[serde(default)]
         flows: Vec<crate::proto::Flow>,
         #[serde(default)]
-        prototype: crate::proto::PrototypeSettings,
+        prototype: Box<crate::proto::PrototypeSettings>,
         /// The page chosen to open the file on for everyone (`page.setOpening`; at most one page):
         /// saving writes it as the document's `current_page` instead of the page the saver was viewing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -719,6 +719,24 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
+    /// Give back the spare capacity of this layer's Vecs (serde grows the first push of a Vec to
+    /// capacity 4, which across a large file is hundreds of megabytes).
+    pub fn shrink_to_fit(&mut self) {
+        self.children.shrink_to_fit();
+        self.fills.shrink_to_fit();
+        self.strokes.shrink_to_fit();
+        self.stroke.dashes.shrink_to_fit();
+        self.effects.shrink_to_fit();
+        self.grids.shrink_to_fit();
+        self.guides.shrink_to_fit();
+        self.exports.shrink_to_fit();
+        self.interactions.shrink_to_fit();
+        self.annotations.shrink_to_fit();
+        self.code_links.shrink_to_fit();
+        self.dev_resources.shrink_to_fit();
+        self.measurements.shrink_to_fit();
+    }
+
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {

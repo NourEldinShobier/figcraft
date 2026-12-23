@@ -756,13 +756,36 @@ pub(crate) struct Row {
 /// document, the page, the expanded set nor the filter changed doesn't walk the tree again.
 #[derive(Clone, Default)]
 struct RowCache {
-    doc: Option<Arc<Document>>,
+    /// Weak (its allocation, so its address can't be reused): the cache, and [`LAST_ROWS`] for good,
+    /// must not keep a closed file alive.
+    doc: Option<std::sync::Weak<Document>>,
     page: Option<NodeId>,
     expanded: u64,
     filter: String,
     rows: Arc<Vec<Row>>,
     /// The width the widest row needs to show its whole name ([`widest_row`]).
     width: f32,
+}
+
+/// The rows [`rows_for`] listed last, for the callers with no `Ui` (`key_nav`, `start_rename`): used
+/// only when it is for the same document, page, expanded set and filter, so it is never stale.
+static LAST_ROWS: std::sync::Mutex<Option<RowCache>> = std::sync::Mutex::new(None);
+
+/// The rows to list for a caller with no `Ui`: [`rows_for`]'s last list when it fits, else listed.
+fn rows_now(doc: &Arc<Document>, page: NodeId, expanded: &BTreeSet<NodeId>, filter: &str) -> Arc<Vec<Row>> {
+    let ex = if filter.is_empty() { hash_expanded(expanded) } else { 0 };
+    let last = LAST_ROWS.lock().ok().and_then(|g| g.clone());
+    match last {
+        Some(c)
+            if c.doc.as_ref().is_some_and(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
+                && c.page == Some(page)
+                && c.expanded == ex
+                && c.filter == filter =>
+        {
+            c.rows
+        }
+        _ => Arc::new(listed_rows(doc, page, expanded, filter)),
+    }
 }
 
 fn hash_expanded(expanded: &BTreeSet<NodeId>) -> u64 {
@@ -776,18 +799,20 @@ fn hash_expanded(expanded: &BTreeSet<NodeId>) -> u64 {
 pub(crate) fn rows_for(ui: &Ui, doc: &Arc<Document>, page: NodeId, expanded: &BTreeSet<NodeId>, filter: &str) -> Arc<Vec<Row>> {
     let ex = if filter.is_empty() { hash_expanded(expanded) } else { 0 };
     let id = Id::unique("layer_rows");
-    let fresh = ui
-        .data(|d| d.get_temp::<RowCache>(id))
-        .filter(|c| c.doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, doc)) && c.page == Some(page) && c.expanded == ex && c.filter == filter);
+    let fresh = ui.data(|d| d.get_temp::<RowCache>(id)).filter(|c| {
+        c.doc.as_ref().is_some_and(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc))) && c.page == Some(page) && c.expanded == ex && c.filter == filter
+    });
     if let Some(c) = fresh {
         return c.rows;
     }
     let rows = Arc::new(listed_rows(doc, page, expanded, filter));
     // Outside the context's data lock: laying out the names takes the context too.
     let width = widest_row(ui, doc, page, &rows);
-    ui.data_mut(|d| {
-        d.insert_temp(id, RowCache { doc: Some(doc.clone()), page: Some(page), expanded: ex, filter: filter.to_string(), rows: rows.clone(), width })
-    });
+    let cache = RowCache { doc: Some(Arc::downgrade(doc)), page: Some(page), expanded: ex, filter: filter.to_string(), rows: rows.clone(), width };
+    if let Ok(mut last) = LAST_ROWS.lock() {
+        *last = Some(cache.clone());
+    }
+    ui.data_mut(|d| d.insert_temp(id, cache));
     rows
 }
 
@@ -849,7 +874,7 @@ fn listed_rows(doc: &Document, page: NodeId, expanded: &BTreeSet<NodeId>, filter
     if filter.is_empty() {
         collect(doc, page, 0, false, false, expanded, &mut rows);
     } else {
-        matching(doc, page, filter, &mut rows);
+        matching(doc, page, filter, false, false, &mut rows);
     }
     rows
 }
@@ -884,19 +909,21 @@ fn collect(doc: &Document, id: NodeId, depth: usize, dimmed: bool, locked: bool,
     }
 }
 
-/// Layers whose name contains `q` (lowercase), in panel order as a flat list.
-fn matching(doc: &Document, id: NodeId, q: &str, out: &mut Vec<Row>) {
+/// Layers whose name contains `q` (lowercase), in panel order as a flat list. `dimmed` and
+/// `locked` say whether the layers above `id` hide its children or lock them, carried down so no
+/// match walks its ancestors.
+fn matching(doc: &Document, id: NodeId, q: &str, dimmed: bool, locked: bool, out: &mut Vec<Row>) {
     let Some(n) = doc.node(id) else { return };
+    let dim_kids = !n.is_page() && hides_children(n, dimmed);
+    let lock_kids = locked || (!n.is_page() && n.locked);
     for c in panel_children(n) {
         let Some(cn) = doc.node(*c) else { continue };
         let name = if cn.name.is_empty() { cn.kind.label() } else { cn.name.as_str() };
-        if name.to_lowercase().contains(q) {
-            let above: Vec<&figcraft_doc::Node> = doc.ancestors(*c).iter().filter_map(|a| doc.node(*a)).filter(|a| !a.is_page()).collect();
-            let dimmed = above.iter().any(|a| hides_children(a, false));
-            out.push(Row { id: *c, depth: 0, has_kids: false, dimmed, locked_above: above.iter().any(|a| a.locked) });
+        if crate::canvas::search_hits::has_ci(name, q) {
+            out.push(Row { id: *c, depth: 0, has_kids: false, dimmed: dim_kids, locked_above: lock_kids });
         }
         if out.len() < 5000 {
-            matching(doc, *c, q, out);
+            matching(doc, *c, q, dim_kids, lock_kids, out);
         }
     }
 }
@@ -921,7 +948,7 @@ pub(crate) fn key_nav(app: &mut FigApp, key: egui::Key, shift: bool) -> bool {
     let (doc, page, sel) = (ds.doc.clone(), ds.page, ds.selection.clone());
     // The rows as listed: the expanded tree, or the search results.
     let filter = app.ui.layer_filter.trim().to_lowercase();
-    let rows = listed_rows(&doc, page, &app.ui.expanded, &filter);
+    let rows = rows_now(&doc, page, &app.ui.expanded, &filter);
     let select = |app: &mut FigApp, ids: Vec<NodeId>, anchor: NodeId| {
         app.ui.layer_anchor = Some(anchor);
         app.run("select.set", json!({"ids": ids}));
@@ -990,7 +1017,7 @@ pub(crate) fn start_rename(app: &mut FigApp, ids: &[NodeId]) {
     for a in ids.iter().flat_map(|i| doc.ancestors(*i)).filter(|a| *a != page) {
         app.ui.expanded.insert(a);
     }
-    let rows = listed_rows(&doc, page, &app.ui.expanded, &app.ui.layer_filter.trim().to_lowercase());
+    let rows = rows_now(&doc, page, &app.ui.expanded, &app.ui.layer_filter.trim().to_lowercase());
     let Some(id) = rows.iter().map(|r| r.id).find(|r| ids.contains(r)) else { return };
     app.ui.left_tab = LeftTab::File;
     app.ui.open_left_panel();
@@ -1207,14 +1234,15 @@ fn select_clicked(app: &mut FigApp, rows: &[Row], sel: &[NodeId], id: NodeId, m:
         // Shift: the visible rows from the anchor to here (added to the selection with Cmd).
         let (lo, hi) = (ai.min(bi), ai.max(bi));
         let mut s: Vec<NodeId> = if m.command { sel.to_vec() } else { vec![] };
+        let mut have: std::collections::HashSet<NodeId> = s.iter().copied().collect();
         for x in order.get(lo..=hi).unwrap_or_default() {
-            if !s.contains(x) {
+            if have.insert(*x) {
                 s.push(*x);
             }
         }
         // A layer under a selected ancestor is covered by it, not a member of its own.
         if let Ok(ds) = app.session.ds() {
-            let all = s.clone();
+            let all: std::collections::HashSet<NodeId> = s.iter().copied().collect();
             s.retain(|x| !ds.doc.ancestors(*x).iter().any(|a| all.contains(a)));
         }
         app.run("select.set", json!({"ids": s}));
@@ -1553,7 +1581,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         let last = ((viewport.max.y / pitch).ceil().max(0.0) as usize).saturating_add(1).min(rows.len());
         // Compute each visible row's root once, plus one neighbor outside each end
         // so scrolling never rounds a seam in the middle of a selected subtree.
-        let selected_ids: BTreeSet<_> = sel.iter().copied().collect();
+        let selected_ids = selected_set(ui, &sel);
         let roots_start = first.saturating_sub(1);
         let roots: Vec<_> = rows.iter().take(last.saturating_add(1)).skip(roots_start).map(|r| selection_root(&doc, &selected_ids, r.id)).collect();
         let band = Rect::from_x_y_ranges(left..=(left + row_w), (top + first as f32 * pitch)..=(top + last as f32 * pitch));
@@ -1775,4 +1803,17 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         select_clicked(app, &rows, &sel, id, m);
     }
     let _ = Color32::TRANSPARENT;
+}
+
+/// The selection as a set, rebuilt only when it changed, not every frame.
+fn selected_set(ui: &Ui, sel: &[NodeId]) -> Arc<BTreeSet<NodeId>> {
+    let key = Id::unique("layer_selected_ids");
+    if let Some((was, set)) = ui.data(|d| d.get_temp::<(Vec<NodeId>, Arc<BTreeSet<NodeId>>)>(key))
+        && was == sel
+    {
+        return set;
+    }
+    let set: Arc<BTreeSet<NodeId>> = Arc::new(sel.iter().copied().collect());
+    ui.data_mut(|d| d.insert_temp(key, (sel.to_vec(), set.clone())));
+    set
 }

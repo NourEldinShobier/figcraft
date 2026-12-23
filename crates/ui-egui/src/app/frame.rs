@@ -173,7 +173,11 @@ impl FigApp {
     /// Say that `n` documents left unsaved by a crash were opened again from recovery copies.
     pub fn note_recovered(&mut self, n: usize) {
         if n > 0 {
-            self.toast(i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[]));
+            // Not in the notification list yet: a restore finishing while this shows says it with
+            // its own message, which replaces this one ([`crate::restore::begin`]).
+            let msg = i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[]);
+            self.ui.toast = Some((msg.clone(), ToastClock::Raised));
+            self.restore.recovery = Some(msg);
         }
     }
 

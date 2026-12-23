@@ -265,9 +265,15 @@ fn a_partial_import_survives_cancelling_or_failing_the_higher_limits_retry() {
     let queued = u.app.ui.pending_opens.first().expect("keyboard confirms the retry");
     assert_eq!(queued.command, "file.open");
     assert_eq!(queued.params["higherFigLimits"], true);
-    for _ in 0..5 {
+    // The retry is read on a worker: frames until it has ended.
+    for _ in 0..4000 {
         u.frame(vec![]);
+        if u.app.opening.is_empty() && u.app.ui.pending_opens.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
+    u.frame(vec![]);
     assert!(u.app.ui.pending_opens.is_empty());
     assert!(u.app.ui.fig_import_retries.is_empty());
     assert!(u.app.ui.last_error.is_some());

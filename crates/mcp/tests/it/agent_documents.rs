@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 struct Shared {
     app: Rc<RefCell<Headless>>,
     target: Option<Value>,
+    memo: Option<Value>,
 }
 
 impl Backend for Shared {
@@ -33,11 +34,43 @@ impl Backend for Shared {
     fn set_target(&mut self, doc: Option<Value>) {
         self.target = doc;
     }
+
+    fn target_memo(&self) -> Option<Value> {
+        self.memo.clone()
+    }
+
+    fn set_target_memo(&mut self, memo: Option<Value>) {
+        self.memo = memo;
+    }
+}
+
+/// The app, with one edit by someone else that lands right after the first revision read.
+struct Racy {
+    app: Rc<RefCell<Headless>>,
+    slip: bool,
+}
+
+impl Backend for Racy {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let r = self.app.borrow_mut().call(method, params);
+        if method == "doc.revision" && std::mem::take(&mut self.slip) {
+            self.app.borrow_mut().call("engine.execute", json!({"command": "frame.create", "params": {"width": 5, "height": 5}})).unwrap();
+        }
+        r
+    }
+
+    fn has_ui(&self) -> bool {
+        false
+    }
+
+    fn describe(&self) -> String {
+        "racy".into()
+    }
 }
 
 /// An initialized server on `app`; every agent is the client "Claude".
 fn agent(app: &Rc<RefCell<Headless>>) -> Server {
-    let mut s = Server::new(Box::new(Shared { app: app.clone(), target: None }));
+    let mut s = Server::new(Box::new(Shared { app: app.clone(), target: None, memo: None }));
     rpc(&mut s, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "Claude", "version": "1"}}));
     s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     s
@@ -176,4 +209,63 @@ fn a_target_closed_by_the_user_says_who_closed_it() {
     app.borrow_mut().call("engine.execute", json!({"command": "file.close", "params": {"force": true}, "document": id})).unwrap();
     let (failed, text) = tool(&mut a, "find_nodes", json!({"name": "x"}));
     assert!(failed && text.contains("closed by the user"), "{text}");
+}
+
+/// Every text block of a tool call, and whether it failed.
+fn blocks(s: &mut Server, name: &str, args: Value) -> (bool, Vec<String>) {
+    let r = rpc(s, "tools/call", json!({"name": name, "arguments": args}));
+    let r = &r["result"];
+    let texts = r["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).map(str::to_string).collect();
+    (r["isError"] == true, texts)
+}
+
+fn frames(app: &Rc<RefCell<Headless>>) -> usize {
+    let doc = app.borrow_mut().call("document.inspect", json!({"depth": 1})).unwrap();
+    doc["pages"][0]["children"].as_array().map_or(0, Vec::len)
+}
+
+#[test]
+fn a_write_after_the_chosen_target_vanished_is_refused_once_and_a_read_goes_on_with_a_notice() {
+    let app = app();
+    let mut a = agent(&app);
+    ok(&mut a, "run_command", json!({"command": "file.new", "params": {"name": "Gone"}}));
+    let id = docs(&mut a).last().unwrap()["id"].clone();
+    ok(&mut a, "use_document", json!({"document": id}));
+    app.borrow_mut().call("engine.execute", json!({"command": "file.close", "params": {"force": true}, "document": id})).unwrap();
+    let (failed, text) = tool(&mut a, "find_nodes", json!({"name": "x"}));
+    assert!(failed && text.contains("next write is refused once"), "{text}");
+    // A read goes on in the file in front, with a notice naming the lost file.
+    let (failed, texts) = blocks(&mut a, "inspect_document", json!({"depth": 1}));
+    assert!(!failed && texts.iter().any(|t| t.contains("Gone") && t.contains("is gone")), "{texts:?}");
+    // The write is refused, nothing is created, and the refusal says how to go on.
+    let before = frames(&app);
+    let (failed, text) = tool(&mut a, "create_node", json!({"type": "frame", "name": "Stray"}));
+    assert!(failed && text.contains("Gone") && text.contains("use_document") && text.contains("open_file") && text.contains("`document`"), "{text}");
+    assert_eq!(frames(&app), before);
+    // Once: the next write acts on the file in front, as it always did.
+    ok(&mut a, "create_node", json!({"type": "frame", "name": "Front"}));
+    assert_eq!(frames(&app), before + 1);
+}
+
+#[test]
+fn a_target_that_never_was_chosen_writes_to_the_file_in_front() {
+    let app = app();
+    let mut a = agent(&app);
+    ok(&mut a, "create_node", json!({"type": "frame", "name": "Front"}));
+    assert_eq!(frames(&app), 1);
+}
+
+#[test]
+fn an_edit_that_slips_in_after_the_ifrev_check_is_refused_with_the_stale_message() {
+    let app = app();
+    let mut reader = agent(&app);
+    let seen = ok(&mut reader, "inspect_document", json!({"depth": 1}))["rev"].as_u64().unwrap();
+    // This backend makes another edit right after the revision is read for the `ifRev` check.
+    let mut s = Server::new(Box::new(Racy { app: app.clone(), slip: true }));
+    rpc(&mut s, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "Claude", "version": "1"}}));
+    s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let before = frames(&app);
+    let (failed, text) = tool(&mut s, "create_node", json!({"type": "frame", "name": "Mine", "ifRev": seen}));
+    assert!(failed && text.contains("stale") && text.contains("nothing was changed"), "{text}");
+    assert_eq!(frames(&app), before + 1, "only the other edit landed");
 }

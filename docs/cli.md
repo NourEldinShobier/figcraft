@@ -248,6 +248,8 @@ neutral tone curve; the document keeps that picture, not the raw file). Outputs:
 frames, one page each), `.fig` (the whole file, experimental, as `export --format fig`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
+Converting a `.figcraft` to a `.figcraft` (including over itself with `--in-place`) keeps the file's versions and branches.
+
 When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
 `--strict` refuses to write a `.fig` or `.penpot` `<out>` that would leave out or change content,
 as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error.
@@ -257,7 +259,7 @@ as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it 
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict] [--check] [--on-error stop|continue] [--timings]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--overwrite] [--strict] [--check] [--on-error stop|continue] [--timings]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -287,6 +289,11 @@ The result lines are printed once the script is through, so none of them reports
 took back. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
 result that would leave out or change content, as for `export`: the result lines are printed, the
 file is not written, and the command exits 1.
+
+Every `--out` is written to a staging file and renamed into place, so a reader never sees a
+half-written file. When `--out` is the `--in` `.figcraft` file and it changed on disk since the run
+loaded it (the app's auto-save or another writer saved it), `run` writes nothing, says so and exits
+1; run again to start from the current file, or pass `--overwrite` to replace it anyway.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
 ([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that
@@ -470,4 +477,4 @@ table with the build time and edits of a deep main component (icon colour, glyph
 layer) and of the 72 button mains, where all copies follow. Zeros are dropped and counts above
 100,000 are capped to 100,000; `--instances 0` skips this table.
 
-`--open FILE` times opening a real `.figcraft` file (read only) instead: the load, the document state, load issues and the node count of each page. Set `FIGCRAFT_OPEN_TIMINGS=1` to split the load into phases.
+`--open FILE` times opening a real `.figcraft` file (read only) instead: the load, the document state, load issues and the node count of each page. Set `FIGCRAFT_OPEN_TIMINGS=1` to split the load into phases, and `FIGCRAFT_OPEN_HOLD_SECS=N` to keep the file open N seconds after loading (to read memory once the background spill has finished).

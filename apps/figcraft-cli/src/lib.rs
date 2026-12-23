@@ -117,7 +117,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
         Command::Run(a) => confined(&a.roots, || {
-            let options = files::RunOptions { check: a.check, keep_going: a.on_error == "continue", timings: a.timings };
+            let options = files::RunOptions { check: a.check, keep_going: a.on_error == "continue", timings: a.timings, overwrite: a.overwrite };
             files::run_script_with(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, options, io)
         }),
         Command::Commands(a) => {

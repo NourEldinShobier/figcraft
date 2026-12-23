@@ -36,6 +36,15 @@ pub trait Backend {
     /// Set (or, with `None`, clear) the [`Backend::target`]. Backends that cannot keep one ignore it.
     fn set_target(&mut self, _doc: Option<Value>) {}
 
+    /// What the tools remember of the file the agent chose as [`Backend::target`]: `{label, path,
+    /// lost}`, where `lost` is true once that file went away. Backends that cannot keep one ignore it.
+    fn target_memo(&self) -> Option<Value> {
+        None
+    }
+
+    /// Set (or, with `None`, clear) the [`Backend::target_memo`].
+    fn set_target_memo(&mut self, _memo: Option<Value>) {}
+
     /// A one-line note for the next tool result, given once (e.g. that the server switched the
     /// app's auto-save on).
     fn notice(&mut self) -> Option<String> {
@@ -122,6 +131,10 @@ pub struct Attached {
     timeout: Option<Duration>,
     /// [`Backend::target`].
     target: Option<Value>,
+    /// [`Backend::target_memo`].
+    memo: Option<Value>,
+    /// What the next tool result says about an app restart ([`Backend::notice`]).
+    pending_notice: Option<String>,
     /// How many times the app was found restarted (it makes a new token at every start): ids and
     /// the target document from before are void.
     restarts: u64,
@@ -136,10 +149,20 @@ pub struct Attached {
 }
 
 impl Attached {
-    /// Use `token` from now on. A different one means the app restarted: count it.
+    /// Use `token` from now on. A different one means the app restarted: count it, and drop what
+    /// was tied to the old instance (its document numbers start over, so the target would name
+    /// another file).
     fn adopt_token(&mut self, token: String) {
         if self.token.as_ref().is_some_and(|old| *old != token) {
             self.restarts += 1;
+            let was = self.target.take();
+            self.memo = None;
+            self.pending_notice = Some(match was {
+                Some(t) => format!(
+                    "the FigCraft app restarted: its document numbers start over, so the target document {t} is cleared and calls act on the file in front until use_document or open_file sets another; document ids, `rev` and `ifRev` values from before are void (read again)"
+                ),
+                None => "the FigCraft app restarted: its document numbers start over, so document ids, `rev` and `ifRev` values from before are void (list the files again with run_command doc.list)".into(),
+            });
         }
         self.token = Some(token);
     }
@@ -173,6 +196,8 @@ impl Attached {
             token: None,
             challenge: None,
             target: None,
+            memo: None,
+            pending_notice: None,
             restarts: 0,
             unused: true,
             token_source: None,
@@ -364,6 +389,7 @@ impl Attached {
     fn attempt(&mut self, method: &str, params: &Value) -> Result<Value, AttachError> {
         let id = self.next_id;
         self.next_id += 1;
+        let restarts_before = self.restarts;
         if self.conn.is_none() || self.stale() {
             // The app makes a new token at every start: one that restarted needs the new one.
             if let Some(token) = self.token_source.as_ref().and_then(|f| f()) {
@@ -378,6 +404,14 @@ impl Attached {
                     AttachError::NotReachable(msg)
                 }
             })?;
+        }
+        // A call built before the restart names a document number of the old instance: it could
+        // land in another file now, so it is not sent.
+        if self.restarts != restarts_before && params.get("document").is_some_and(Value::is_u64) {
+            return Err(AttachError::App(format!(
+                "the FigCraft app at {} restarted and its document numbers start over: the document {} you named is void (request was not sent); list the files with run_command doc.list and name one again",
+                self.addr, params["document"]
+            )));
         }
         let fresh = std::mem::replace(&mut self.unused, false);
         // Built after the token was refreshed: a restarted app refuses the old one.
@@ -468,6 +502,18 @@ impl Backend for Attached {
 
     fn set_target(&mut self, doc: Option<Value>) {
         self.target = doc;
+    }
+
+    fn target_memo(&self) -> Option<Value> {
+        self.memo.clone()
+    }
+
+    fn set_target_memo(&mut self, memo: Option<Value>) {
+        self.memo = memo;
+    }
+
+    fn notice(&mut self) -> Option<String> {
+        self.pending_notice.take()
     }
 
     fn describe(&self) -> String {

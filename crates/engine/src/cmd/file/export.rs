@@ -576,15 +576,17 @@ fn scale_label(scale: f64) -> String {
 }
 
 /// `name` made unique among `taken` by numbering it before the extension (`icon 2.png`).
+/// Names compare in lowercase (`Icon.png` and `icon.png` are one file on Windows and macOS);
+/// `taken` holds the lowercase form and the returned name keeps its case.
 fn unique_name(name: String, taken: &mut std::collections::HashSet<String>) -> String {
-    if taken.insert(name.clone()) {
+    if taken.insert(name.to_lowercase()) {
         return name;
     }
     let (stem, dot_ext) = match name.rfind('.') {
         Some(i) => name.split_at(i),
         None => (name.as_str(), ""),
     };
-    (2..).map(|n| format!("{stem} {n}{dot_ext}")).find(|candidate| taken.insert(candidate.clone())).unwrap_or(name)
+    (2..).map(|n| format!("{stem} {n}{dot_ext}")).find(|candidate| taken.insert(candidate.to_lowercase())).unwrap_or(name)
 }
 
 /// Each layer of `ids` on its own in every format and scale, no per-layer export settings needed.
@@ -773,5 +775,15 @@ mod filename_tests {
             .collect();
         let files: Vec<_> = jobs_for(items, &doc).into_iter().map(|job| job.file).collect();
         assert_eq!(files, cases.map(|(_, _, expected)| expected));
+    }
+
+    #[test]
+    fn many_file_names_that_differ_only_in_case_do_not_collide() {
+        let mut taken = std::collections::HashSet::new();
+        let first = unique_name("Icon.png".into(), &mut taken);
+        let second = unique_name("icon.png".into(), &mut taken);
+        assert_eq!(first, "Icon.png");
+        assert_ne!(second.to_lowercase(), first.to_lowercase());
+        assert!(second.starts_with("icon"), "keeps the written case: {second}");
     }
 }

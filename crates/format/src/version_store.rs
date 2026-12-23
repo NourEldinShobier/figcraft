@@ -14,6 +14,7 @@ use figcraft_doc::{Document, ImageData, PublishedLibrary};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
+use crate::spill::Packed;
 use crate::{
     BRANCH_INDEX, Branch, BranchState, FiniteValue, FormatError, MAX_MEMBER, NativeBranchEntry, NativeBranchIndex, NativeBranchState,
     NativeVersionEntry, NativeVersionIndex, Snapshot, Version, io_err, is_valid_version_id, library, native_image_index,
@@ -29,7 +30,7 @@ const SINGLE_ENTRY_NAME: &str = "v.json";
 /// compact in RAM and passes through into saved archives without decompression or recompression.
 #[derive(Clone, Debug)]
 pub(crate) struct StoredVersion {
-    archive: Arc<Vec<u8>>,
+    archive: Packed,
     pub(crate) images: BTreeMap<String, ImageData>,
     compact_cached: Arc<OnceLock<bool>>,
 }
@@ -50,7 +51,7 @@ impl StoredVersion {
             writer.raw_copy_file_rename(entry, SINGLE_ENTRY_NAME).ok()?;
             writer.finish().ok()?;
         }
-        Some(Self { archive: Arc::new(cursor.into_inner()), images, compact_cached: Arc::new(OnceLock::new()) })
+        Some(Self { archive: Packed::new(cursor.into_inner()), images, compact_cached: Arc::new(OnceLock::new()) })
     }
 
     /// Compress raw JSON bytes once into a single-entry archive (used when the source archive does
@@ -66,7 +67,7 @@ impl StoredVersion {
         }
         let compact_cached = Arc::new(OnceLock::new());
         let _ = compact_cached.set(crate::compact::json_uses_compact(json));
-        Ok(Self { archive: Arc::new(cursor.into_inner()), images, compact_cached })
+        Ok(Self { archive: Packed::new(cursor.into_inner()), images, compact_cached })
     }
 
     /// Whether the stored snapshot uses compact-only mirror or vector-table entries.
@@ -76,17 +77,19 @@ impl StoredVersion {
 
     /// Whether both hold the same member: checksum, sizes and compressed bytes.
     pub(crate) fn same_bytes(&self, other: &Self) -> bool {
-        self.archive == other.archive
+        self.archive.same_bytes(&other.archive)
     }
 
-    /// Bytes this snapshot holds in RAM: its compressed single-entry archive.
+    /// Packed size of this snapshot: its compressed single-entry archive, whether that sits in RAM
+    /// or in a spill file. Feeds the packed-size cap.
     pub(crate) fn compressed_len(&self) -> u64 {
-        self.archive.len() as u64
+        self.archive.len()
     }
 
     /// Decompress the snapshot JSON on demand when inspecting or restoring a historical version.
     pub(crate) fn decompress(&self) -> Result<Vec<u8>, FormatError> {
-        let mut archive = ZipArchive::new(Cursor::new(self.archive.as_slice())).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+        let packed = self.archive.bytes()?;
+        let mut archive = ZipArchive::new(Cursor::new(packed.as_ref())).map_err(|e| FormatError::Corrupt(e.to_string()))?;
         let entry = archive.by_index(0).map_err(|e| FormatError::Corrupt(e.to_string()))?;
         let declared = entry.size();
         if declared > MAX_MEMBER {
@@ -104,7 +107,8 @@ impl StoredVersion {
 
     /// Copy the pre-compressed member verbatim into `writer` under `name` (zero recompression).
     pub(crate) fn write_raw_into<W: Write + Seek>(&self, writer: &mut ZipWriter<W>, name: &str) -> Result<(), FormatError> {
-        let mut archive = ZipArchive::new(Cursor::new(self.archive.as_slice())).map_err(io_err)?;
+        let packed = self.archive.bytes()?;
+        let mut archive = ZipArchive::new(Cursor::new(packed.as_ref())).map_err(io_err)?;
         let entry = archive.by_index_raw(0).map_err(io_err)?;
         writer.raw_copy_file_rename(entry, name).map_err(io_err)
     }
@@ -331,4 +335,39 @@ pub(crate) fn write_library<W: Write + Seek>(
         write_image_stream(writer, &member, img)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    fn big_json() -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let hex: String = (0..1_200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                char::from(b"0123456789abcdef"[(x >> 20) as usize & 15])
+            })
+            .collect();
+        format!(r#"{{"a":"{hex}"}}"#).into_bytes()
+    }
+
+    #[test]
+    fn large_version_round_trips_through_clone_and_raw_copy() {
+        let json = big_json();
+        let v = StoredVersion::from_json_bytes(&json, BTreeMap::new()).unwrap();
+        let copy = v.clone();
+        drop(v);
+        assert_eq!(copy.decompress().unwrap(), json);
+        assert!(copy.same_bytes(&copy.clone()));
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        copy.write_raw_into(&mut zip, "x.json").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut out = Vec::new();
+        archive.by_name("x.json").unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, json);
+    }
 }

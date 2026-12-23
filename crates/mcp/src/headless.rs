@@ -13,6 +13,8 @@ pub struct Headless {
     pub session: Session,
     /// [`Backend::target`].
     target: Option<Value>,
+    /// [`Backend::target_memo`].
+    memo: Option<Value>,
     /// Why this server is headless, shown by [`Backend::describe`]; empty when not known.
     reason: &'static str,
 }
@@ -55,7 +57,7 @@ impl Headless {
         if !session.live.available() {
             session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(|| {}))));
         }
-        Self { session, target: None, reason: "" }
+        Self { session, target: None, memo: None, reason: "" }
     }
 
     /// Say why this session is headless ([`Backend::describe`]).
@@ -262,7 +264,20 @@ impl Headless {
                     None | Some(Value::Null) => json!({}),
                     Some(v) => v.clone(),
                 };
-                self.execute_as(p.get("agent").and_then(Value::as_str), p.get("session").and_then(Value::as_str), &cmd, &params)
+                // `expectRev`: refuse when the document moved past the revision the caller read, and
+                // answer with the revision after the command (the app's control channel does the same).
+                let expect = p.get("expectRev").and_then(Value::as_u64);
+                if let Some(want) = expect {
+                    let now = self.session.ds().map_err(|e| e.to_string())?.revision;
+                    if now != want {
+                        return Err(format!("stale: expected revision {want}, the document is at {now}"));
+                    }
+                }
+                let v = self.execute_as(p.get("agent").and_then(Value::as_str), p.get("session").and_then(Value::as_str), &cmd, &params)?;
+                match (expect, self.session.ds()) {
+                    (Some(_), Ok(d)) => Ok(json!({"$rev": d.revision, "result": v})),
+                    _ => Ok(v),
+                }
             }
             "engine.commands" => Ok(Value::Array(
                 figcraft_engine::all_commands().iter().map(|c| json!({"id": c.id, "label": c.label, "params": c.params, "menu": c.menu(), "shortcut": c.shortcut(), "undoable": c.history})).collect(),
@@ -338,6 +353,14 @@ impl Backend for Headless {
 
     fn target(&self) -> Option<Value> {
         self.target.clone()
+    }
+
+    fn target_memo(&self) -> Option<Value> {
+        self.memo.clone()
+    }
+
+    fn set_target_memo(&mut self, memo: Option<Value>) {
+        self.memo = memo;
     }
 
     fn set_target(&mut self, doc: Option<Value>) {

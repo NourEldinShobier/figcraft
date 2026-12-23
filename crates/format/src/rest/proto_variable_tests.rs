@@ -399,7 +399,7 @@ fn scrolling_flows_and_prototype_device() {
         let (doc, _) = import(&f, &no_images).unwrap();
         let NodeKind::Page { flows, prototype, .. } = &doc.node(doc.pages[0]).unwrap().kind else { panic!() };
         assert_eq!(flows.iter().map(|f| f.start).collect::<Vec<_>>(), [named(&doc, "Details").id]);
-        prototype.clone()
+        (**prototype).clone()
     };
     for (d, want) in [
         (json!({"type": "NONE", "rotation": "NONE"}), "None"),

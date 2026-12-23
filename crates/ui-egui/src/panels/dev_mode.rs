@@ -87,9 +87,28 @@ impl CategoryFilter {
     }
 }
 
+/// One version of a document, compared by identity: a cache keyed by it is rebuilt when the
+/// document changes, never when only the view or the selection did (they bump the revision).
+/// It holds the document weakly: its allocation stays, so its address can't be reused while a
+/// cache is keyed by it, and a closed file is not kept alive by the caches.
+#[derive(Clone)]
+struct DocVer(std::sync::Weak<figcraft_doc::Document>);
+
+impl DocVer {
+    fn of(doc: &std::sync::Arc<figcraft_doc::Document>) -> Self {
+        Self(std::sync::Arc::downgrade(doc))
+    }
+}
+
+impl PartialEq for DocVer {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0.as_ptr(), other.0.as_ptr())
+    }
+}
+
 /// Dev Mode UI state: the filters of the ready list and of the annotations, the compare view, and
 /// what the canvas, the lists and the code show, recomputed only when the document (its
-/// revision), the page or the choice change.
+/// version), the page or the choice change.
 #[derive(Default)]
 pub struct DevUi {
     /// The layer whose new-note field takes the keyboard focus once its section draws (the
@@ -99,16 +118,16 @@ pub struct DevUi {
     pub categories: CategoryFilter,
     pub compare: Option<crate::dev_compare::CompareView>,
     annotated: Vec<NodeId>,
-    annotated_key: Option<(u64, u64, NodeId)>,
+    annotated_key: Option<(DocVer, NodeId)>,
     /// The measurements kept on the current page, with their lines.
     measured: Vec<Placed>,
-    measured_key: Option<(u64, u64, NodeId)>,
+    measured_key: Option<(DocVer, NodeId)>,
     ready: Vec<DevItem>,
-    ready_key: Option<(u64, u64, usize)>,
+    ready_key: Option<(DocVer, usize)>,
     /// Every ready-for-dev frame (the focus view's previous / next).
     focus_list: Vec<NodeId>,
-    focus_key: Option<(u64, u64)>,
-    code: Option<((u64, u64, NodeId, CodeLang), String)>,
+    focus_key: Option<DocVer>,
+    code: Option<((DocVer, NodeId, CodeLang), String)>,
     playground: Playground,
 }
 
@@ -121,7 +140,7 @@ struct Playground {
     shown: Option<(PlayKey, Played)>,
 }
 
-type PlayKey = (u64, u64, NodeId, String, CodeLang);
+type PlayKey = (DocVer, NodeId, String, CodeLang);
 
 struct Played {
     preview: Option<egui::TextureHandle>,
@@ -142,8 +161,8 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         return;
     }
     let Ok(ds) = app.session.ds() else { return };
-    let key = (ds.uid, ds.revision, ds.page);
-    if app.ui.dev.annotated_key != Some(key) {
+    let key = (DocVer::of(&ds.doc), ds.page);
+    if app.ui.dev.annotated_key.as_ref() != Some(&key) {
         app.ui.dev.annotated = annotations::on_page(&ds.doc, ds.page);
         app.ui.dev.annotated_key = Some(key);
     }
@@ -203,8 +222,8 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
 /// changed).
 pub fn refresh_measurements(app: &mut FigApp) {
     let Ok(ds) = app.session.ds() else { return };
-    let key = (ds.uid, ds.revision, ds.page);
-    if app.ui.dev.measured_key != Some(key) {
+    let key = (DocVer::of(&ds.doc), ds.page);
+    if app.ui.dev.measured_key.as_ref() != Some(&key) {
         app.ui.dev.measured = dev_measurements::on_page(&ds.doc, ds.page);
         app.ui.dev.measured_key = Some(key);
     }
@@ -311,7 +330,7 @@ pub fn code(app: &mut FigApp, ui: &Ui, id: NodeId, lang: CodeLang) -> String {
         let draft = CodeLink { template, ..link.clone() };
         return code_connect::connected_code(&ds.doc, id, lang, &draft).unwrap_or_default();
     }
-    let key = (ds.uid, ds.revision, id, lang);
+    let key = (DocVer::of(&ds.doc), id, lang);
     match &app.ui.dev.code {
         Some((k, c)) if *k == key => c.clone(),
         _ => {
@@ -329,13 +348,13 @@ pub fn code(app: &mut FigApp, ui: &Ui, id: NodeId, lang: CodeLang) -> String {
 pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, lang: CodeLang) -> Option<String> {
     figcraft_engine::playground::component_of(doc, id)?;
     let t = Tokens::get(ui.ctx());
-    let Ok((uid, revision)) = app.session.ds().map(|d| (d.uid, d.revision)) else { return None };
+    let Ok(ver) = app.session.ds().map(|d| DocVer::of(&d.doc)) else { return None };
     let comps = crate::component_panel::local_components(app, ui, doc);
     let play = &mut app.ui.dev.playground;
     if play.target != Some(id) {
         *play = Playground { target: Some(id), ..Playground::default() };
     }
-    let key: PlayKey = (uid, revision, id, serde_json::Value::Object(play.values.clone()).to_string(), lang);
+    let key: PlayKey = (ver.clone(), id, serde_json::Value::Object(play.values.clone()).to_string(), lang);
     if play.shown.as_ref().is_none_or(|(k, _)| *k != key) {
         // Values the component no longer takes (a property renamed or removed) are dropped.
         let built = figcraft_engine::playground::build(doc, id, &play.values).or_else(|_| {
@@ -347,7 +366,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
             properties: figcraft_engine::playground::properties(&copy, inst)["properties"].as_array().cloned().unwrap_or_default(),
             code: code_for(&copy, inst, lang),
         });
-        let key = (uid, revision, id, serde_json::Value::Object(play.values.clone()).to_string(), lang);
+        let key = (ver, id, serde_json::Value::Object(play.values.clone()).to_string(), lang);
         play.shown = played.map(|p| (key, p));
     }
     let Some((_, shown)) = &play.shown else { return None };
@@ -1105,8 +1124,8 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(ds) = app.session.ds() else { return };
     let filter = app.ui.dev.filter.min(FILTERS.len() - 1);
-    let key = (ds.uid, ds.revision, filter);
-    if app.ui.dev.ready_key != Some(key) {
+    let key = (DocVer::of(&ds.doc), filter);
+    if app.ui.dev.ready_key.as_ref() != Some(&key) {
         let (status, changed_only) = FILTERS.get(filter).map_or((None, false), |f| (f.0, f.1));
         app.ui.dev.ready = devinspect::dev_items(&ds.doc, status, None);
         app.ui.dev.ready.retain(|i| i.changed || !changed_only);
@@ -1195,8 +1214,8 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     // A version preview has the top of the canvas.
     let (Some(id), None) = (ds.focused(), ds.preview.as_ref()) else { return };
     let doc = ds.doc.clone();
-    let key = (ds.uid, ds.revision);
-    if app.ui.dev.focus_key != Some(key) {
+    let key = DocVer::of(&ds.doc);
+    if app.ui.dev.focus_key.as_ref() != Some(&key) {
         app.ui.dev.focus_list = devinspect::dev_items(&doc, Some(DevStatus::ReadyForDev), None).into_iter().map(|i| i.id).collect();
         app.ui.dev.focus_key = Some(key);
     }

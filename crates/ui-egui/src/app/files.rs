@@ -362,9 +362,25 @@ impl FigApp {
                     repaint_in(ctx, if now < at { at - now } else { 1.0 });
                 } else {
                     self.ui.auto_save_at = None;
-                    let files: Vec<_> =
-                        self.session.docs.iter().filter(due).map(|d| (d.uid, figcraft_engine::cmd::file::FileSnapshot::of(d))).collect();
-                    for (uid, file) in files {
+                    let uids: Vec<u64> = self.session.docs.iter().filter(due).map(|d| d.uid).collect();
+                    for uid in uids {
+                        // As an explicit save does: the checks and the pinned images here, the thumbnail
+                        // and the streamed write on the worker (no whole-archive buffer).
+                        let prepared = self
+                            .session
+                            .docs
+                            .iter_mut()
+                            .find(|d| d.uid == uid)
+                            .ok_or(figcraft_engine::EngineError::NoDocument)
+                            .and_then(figcraft_engine::cmd::file::PreparedNativeSave::for_auto_save);
+                        let file = match prepared {
+                            Ok(file) => file,
+                            Err(e) => {
+                                failed.get_or_insert(e.to_string());
+                                self.ui.auto_save_at = Some((now + AUTO_SAVE_RETRY_SECS, changes, now));
+                                continue;
+                            }
+                        };
                         // The write runs under the roots this frame runs in, as it did here.
                         let roots = figcraft_engine::file_access::current();
                         #[cfg(test)]
@@ -372,10 +388,7 @@ impl FigApp {
                         let encode = move || {
                             #[cfg(test)]
                             let _held = gate.as_ref().map(|g| g.lock());
-                            let written = file
-                                .encode()
-                                .and_then(|bytes| figcraft_engine::file_access::confined(roots.as_ref(), || file.write_off_thread(&bytes)));
-                            (file, written)
+                            figcraft_engine::file_access::confined(roots.as_ref(), || file.write_auto_save())
                         };
                         match std::thread::Builder::new().name("figcraft-save".into()).stack_size(figcraft_render::RENDER_STACK).spawn(encode) {
                             Ok(h) => self.ui.auto_saving.push((uid, h)),
@@ -431,7 +444,9 @@ impl FigApp {
             return std::borrow::Cow::Borrowed(params);
         }
         let mut params = params.clone();
-        params["skip"] = self.ui.auto_saving.iter().map(|(uid, _)| *uid).collect();
+        let mut skip = params["skip"].as_array().cloned().unwrap_or_default();
+        skip.extend(self.ui.auto_saving.iter().map(|(uid, _)| Value::from(*uid)));
+        params["skip"] = Value::Array(skip);
         std::borrow::Cow::Owned(params)
     }
 

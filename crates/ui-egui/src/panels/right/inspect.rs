@@ -71,7 +71,9 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
 /// thumbnails until the document changes, the formats for the session.
 #[derive(Clone, Default)]
 struct AssetUi {
-    revision: u64,
+    /// The document version the thumbnails were drawn from (weakly: its address can't be reused, and
+    /// a closed file is not kept alive).
+    doc: Option<std::sync::Weak<figcraft_doc::Document>>,
     thumbs: std::collections::HashMap<NodeId, Option<egui::TextureHandle>>,
     formats: std::collections::HashMap<NodeId, usize>,
 }
@@ -95,11 +97,12 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
     }
     let mut export_all_ids: Option<Vec<NodeId>> = all.then(|| assets.iter().map(|a| a.id).collect());
     let mut export_one: Option<(NodeId, ExportSetting, String)> = None;
-    let revision = app.session.ds().map(|d| d.revision).unwrap_or(0);
+    let current = app.session.ds().ok().map(|d| d.doc.clone());
     let cache_id = Id::unique("inspect_asset_ui");
     let mut state: AssetUi = ui.data(|d| d.get_temp(cache_id)).unwrap_or_default();
-    if state.revision != revision {
-        state.revision = revision;
+    // Per document version, not per revision: panning and selecting bump the revision.
+    if state.doc.as_ref().map(std::sync::Weak::as_ptr) != current.as_ref().map(std::sync::Arc::as_ptr) {
+        state.doc = current.as_ref().map(std::sync::Arc::downgrade);
         state.thumbs.clear();
     }
     let px = ASSET_THUMB * ui.ctx().pixels_per_point();

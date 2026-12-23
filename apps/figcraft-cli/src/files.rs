@@ -72,10 +72,10 @@ fn image_format(e: &str) -> Option<ExportFormat> {
 /// Writes through [`figcraft_engine::file_access`] when automation roots are in force, so a
 /// confined run can only write inside a write root (#833).
 ///
-/// Unconfined it writes with `std::fs::write`, as it always did. `file_access::write` stages the
-/// bytes and renames them into place, which **replaces** a symbolic link at `path` instead of
-/// writing through it to its target -- a change of behaviour for anyone whose output path is a
-/// link, and nothing to do with confinement. Inside a root the staged write is the right one:
+/// Unconfined it stages the bytes and renames them into place too, so a reader never sees a
+/// half-written file, but at the link's target when `path` is a symbolic link: it is written
+/// through, as `std::fs::write` always did, not replaced. `file_access::write` stages and renames
+/// at `path` itself, which **replaces** a link; inside a root that is the right one, since
 /// `Roots::check` has already refused a link that leads out of the root.
 fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
     if let Some(dir) = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -84,7 +84,13 @@ fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
     if figcraft_engine::file_access::current().is_some() {
         return figcraft_engine::file_access::write(path, bytes).map_err(|e| CliError::Failed(e.to_string()));
     }
-    std::fs::write(path, bytes).map_err(|e| CliError::Failed(format!("{path}: {e}")))
+    // Staged and renamed into place, so a reader (the app's auto-save, an agent) never sees a
+    // half-written file. A link is followed first: the rename would replace the link itself.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf()),
+        _ => Path::new(path).to_path_buf(),
+    };
+    figcraft_format::write_file_atomic(&target, bytes).map_err(|e| CliError::Failed(format!("{path}: {e}")))
 }
 
 fn page_named(doc: &Document, name: Option<&str>) -> CliResult<NodeId> {
@@ -186,13 +192,25 @@ fn notes(out: &str, warnings: Vec<String>, strict: bool, io: &mut Io) -> CliResu
 /// Write `doc` to `out`, choosing the format by extension. `strict`: fail, writing nothing, when
 /// the format would leave something out.
 pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut Io) -> CliResult<()> {
+    write_doc_with_history(doc, page, out, strict, (&[], &[]), io)
+}
+
+/// [`write_doc`], keeping `history` (versions and branches) in a `.figcraft` output.
+fn write_doc_with_history(
+    doc: &Document,
+    page: NodeId,
+    out: &str,
+    strict: bool,
+    history: (&[figcraft_format::Version], &[figcraft_format::Branch]),
+    io: &mut Io,
+) -> CliResult<()> {
     let e = ext(out);
     if e == "figcraft" {
         if let Some(dir) = Path::new(out).parent().filter(|d| !d.as_os_str().is_empty()) {
             figcraft_engine::file_access::create_dir_all(dir).map_err(|e| CliError::Failed(e.to_string()))?;
         }
         let thumb = figcraft_engine::cmd::file::thumbnail(doc);
-        figcraft_engine::file_access::save_native_file(out, doc, thumb.as_deref(), &[], &[], &[], || Ok(()))
+        figcraft_engine::file_access::save_native_file(out, doc, thumb.as_deref(), history.0, history.1, &[], || Ok(()))
             .map_err(|e| CliError::Failed(e.to_string()))?;
         return Ok(());
     }
@@ -539,7 +557,10 @@ pub fn convert(input: &str, out: &str, strict: bool, io: &mut Io) -> CliResult<i
         .filter(|p| doc.pages.contains(p))
         .or_else(|| doc.first_page())
         .ok_or_else(|| CliError::Failed("the document has no pages".into()))?;
-    write_doc(&doc, page, out, strict, io)?;
+    // A `.figcraft` to `.figcraft` copy keeps the file's version history and branches.
+    let history: (&[figcraft_format::Version], &[figcraft_format::Branch]) =
+        if ext(input) == "figcraft" && ext(out) == "figcraft" { (&loaded.versions, &loaded.branches) } else { (&[], &[]) };
+    write_doc_with_history(&doc, page, out, strict, history, io)?;
     outln!(io, "{out}");
     Ok(0)
 }
@@ -706,6 +727,8 @@ pub struct RunOptions {
     pub keep_going: bool,
     /// Report where the time went.
     pub timings: bool,
+    /// Let `--out` replace the `--in` file even when it changed on disk since it was loaded.
+    pub overwrite: bool,
 }
 
 const SLOWEST_STEPS: usize = 10;
@@ -741,6 +764,17 @@ fn timings_report(steps: &[BatchStep], took: &[(usize, Duration)], load: Duratio
 #[cfg(test)]
 pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
     run_script_with(script, input, out, strict, RunOptions::default(), io)
+}
+
+/// Refuse to replace `out` (the file `ds` was loaded from) when it changed on disk since: the
+/// app's auto-save or another writer saved it, and writing over it would lose that work.
+fn refuse_changed_on_disk(ds: &figcraft_engine::DocState, out: &str) -> CliResult<()> {
+    if !ds.changed_on_disk() {
+        return Ok(());
+    }
+    Err(CliError::Failed(format!(
+        "{out} wasn't written: it changed on disk since this run loaded it (the app's auto-save or another writer saved it), and writing over it would lose that work. Nothing was written. Run again to start from the current file, write to another path, or pass --overwrite to replace it anyway."
+    )))
 }
 
 pub fn run_script_with(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, options: RunOptions, io: &mut Io) -> CliResult<i32> {
@@ -843,6 +877,9 @@ pub fn run_script_with(script: &str, input: Option<&str>, out: Option<&str>, str
             errln!(io, "error: {} left as it was: not every step applied", plain(out));
         } else {
             let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
+            if !options.overwrite && input.is_some_and(|input| crate::same_file(out, input)) {
+                refuse_changed_on_disk(ds, out)?;
+            }
             refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
             if let Some(input) = input {
                 refuse_dropping_versions(input, out, input_versions_left_out)?;
@@ -1172,6 +1209,46 @@ mod tests {
         }
         assert!(refuse_dropping_images_from_script(Some((input, 3)), active, other.to_str().unwrap()).is_ok());
         assert!(refuse_dropping_images_from_script(Some((input, 0)), active, input).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file saved by someone else since it was loaded is not replaced.
+    #[test]
+    fn a_file_that_changed_on_disk_is_not_replaced() {
+        let dir = temp_dir("changed-on-disk");
+        let a = dir.join("a.figcraft");
+        let a = a.to_str().unwrap();
+        let script = dir.join("script.json");
+        std::fs::write(&script, r#"[{"command": "node.create", "params": {"type": "frame", "width": 10, "height": 10}}]"#).unwrap();
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(a), false, io!()).unwrap(), 0);
+        let mut s = Session::empty();
+        s.execute("file.open", &json!({"path": a})).unwrap();
+        assert!(refuse_changed_on_disk(s.ds().unwrap(), a).is_ok(), "unchanged since it was loaded");
+        let mut bytes = std::fs::read(a).unwrap();
+        bytes.extend_from_slice(b"changed elsewhere");
+        std::fs::write(a, bytes).unwrap();
+        assert!(refuse_changed_on_disk(s.ds().unwrap(), a).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Converting a `.figcraft` to a `.figcraft` (even over itself) keeps its version history.
+    #[test]
+    fn convert_between_figcraft_files_keeps_versions() {
+        let dir = temp_dir("convert-history");
+        let script = dir.join("script.json");
+        std::fs::write(
+            &script,
+            r#"[{"command": "node.create", "params": {"type": "frame", "width": 10, "height": 10}}, {"command": "file.saveVersion", "params": {"name": "v1"}}]"#,
+        )
+        .unwrap();
+        let a = dir.join("a.figcraft");
+        let a = a.to_str().unwrap();
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(a), false, io!()).unwrap(), 0);
+        let before = figcraft_engine::cmd::file::load_path(a, None).unwrap().0.versions.len();
+        assert!(before > 0, "the script saved a version");
+        convert(a, a, false, io!()).unwrap();
+        let after = figcraft_engine::cmd::file::load_path(a, None).unwrap().0.versions.len();
+        assert_eq!(after, before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

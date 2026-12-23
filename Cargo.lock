@@ -3100,6 +3100,7 @@ dependencies = [
  "craft-sketch",
  "craft-video",
  "craft-zip",
+ "crc32fast",
  "figcraft-doc",
  "figcraft-layout",
  "figcraft-pathops",

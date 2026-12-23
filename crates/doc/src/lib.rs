@@ -252,9 +252,18 @@ impl IdAlloc {
 /// stdlib `Arc::ptr_eq` specialization. Short-circuiting here makes `imbl::OrdMap::diff` skip
 /// untouched sibling nodes inside modified leaf chunks in O(1) instead of deep-comparing large
 /// `interactions` trees.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub(crate) struct NodeArc(pub(crate) Arc<Node>);
+
+impl<'de> Deserialize<'de> for NodeArc {
+    /// Reads the node as `Arc<Node>` does, then drops the spare capacity serde left in its Vecs.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut node = Node::deserialize(d)?;
+        node.shrink_to_fit();
+        Ok(Self::new(node))
+    }
+}
 
 impl NodeArc {
     pub(crate) fn new(node: Node) -> Self {
@@ -297,6 +306,9 @@ pub struct Document {
     /// Nodes touched since the last [`take_dirty`](Self::take_dirty) (edited, added or removed).
     #[serde(skip)]
     dirty: Dirty,
+    /// Layer keys to ids (see [`key`]); shared by clones, rebuilt when missing.
+    #[serde(skip)]
+    key_cache: key::KeyCache,
     next_id: IdAlloc,
     #[serde(default)]
     pub styles: Vec<Style>,
@@ -385,6 +397,7 @@ impl Document {
             pages: Vec::new(),
             nodes: imbl::OrdMap::new(),
             dirty: Dirty::default(),
+            key_cache: key::KeyCache::default(),
             next_id: IdAlloc { next: 1, client: 0 },
             styles: Vec::new(),
             variables: Variables::default(),

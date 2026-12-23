@@ -100,7 +100,7 @@ pub struct StrokeProps {
     pub width_profile: Option<WidthProfile>,
     /// A brush the stroke is drawn with instead of a plain band (`None`: plain).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub brush: Option<Brush>,
+    pub brush: Option<Box<Brush>>,
 }
 
 /// A brush stroke: the stroke drawn with a built-in brush shape (`preset`, an id of

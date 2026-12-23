@@ -88,14 +88,26 @@ pub(crate) struct Opening {
     /// Workers still running, closed entries' too: they hold a decoded file's memory and a thread
     /// until they end, so they count against [`MAX_LOADS`].
     live: Arc<AtomicUsize>,
+    /// Open tabs whose file another program saved, being decoded on workers (one per tab).
+    refreshing: Vec<Refreshing>,
+    refresh_tx: Sender<(u64, Preloaded)>,
+    refresh_rx: Receiver<(u64, Preloaded)>,
     /// Tests hold a worker here (it is called with the path before the file is read).
     #[cfg(test)]
     pub(crate) before_load: Option<BeforeLoad>,
 }
 
+/// A tab's replaced file on a worker: the tab, its path and the stamp of the file when it started.
+struct Refreshing {
+    uid: u64,
+    path: String,
+    stamp: figcraft_engine::file_access::Stamp,
+}
+
 impl Default for Opening {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
         Self {
             entries: Vec::new(),
             groups: Vec::new(),
@@ -104,6 +116,9 @@ impl Default for Opening {
             next: 0,
             next_group: 0,
             live: Arc::default(),
+            refreshing: Vec::new(),
+            refresh_tx,
+            refresh_rx,
             #[cfg(test)]
             before_load: None,
         }
@@ -144,6 +159,63 @@ impl Opening {
     /// The window that finishes `entry`: the one it was asked in, the main window once that is gone.
     fn owner(windows: &crate::windows::Windows, entry: &Entry) -> u64 {
         if windows.exists(entry.window) { entry.window } else { 0 }
+    }
+}
+
+impl FigApp {
+    /// Replacements of open tabs' files are being decoded on workers: the next check should come
+    /// when one finishes (it asks for a frame), not before.
+    pub fn refresh_pending(&self) -> bool {
+        !self.opening.refreshing.is_empty()
+    }
+
+    /// The automatic `file.refresh` after another program saved an open file. The decoding of a
+    /// replaced file runs on a worker ([`figcraft_engine::Session::refresh_jobs`]); the command
+    /// itself runs here and takes the decoded file, so a large file costs the UI no long frame.
+    /// A decode is used only while its tab still exists, is clean, and the file still has the
+    /// stamp it was decoded at; otherwise it is dropped and the check starts again.
+    pub fn refresh_files(&mut self, ctx: &Context) -> Option<Value> {
+        let done: Vec<(u64, Preloaded)> = self.opening.refresh_rx.try_iter().collect();
+        // Tabs whose decode is taken by `file.refresh` below: not decoded again before it has.
+        let mut taken = Vec::new();
+        for (uid, loaded) in done {
+            let Some(i) = self.opening.refreshing.iter().position(|r| r.uid == uid) else { continue };
+            let job = self.opening.refreshing.remove(i);
+            let now = figcraft_engine::file_access::stamp(&job.path).ok();
+            // A decode that failed has no stamp of its own: the file's when the worker started.
+            let read = loaded.stamp().unwrap_or_else(|| job.stamp.clone());
+            let same_file = now.as_ref() == Some(&read);
+            let clean = self.session.docs.iter().any(|d| d.uid == uid && d.path.as_deref() == Some(job.path.as_str()) && !d.is_dirty());
+            if same_file && clean {
+                self.session.preload(loaded);
+                taken.push(uid);
+            }
+        }
+        for (uid, job) in self.session.refresh_jobs() {
+            let path = job.path().to_owned();
+            let Ok(stamp) = figcraft_engine::file_access::stamp(&path) else { continue };
+            // A tab being auto-saved moved its file's stamp itself: that is not another program's save.
+            if taken.contains(&uid) || self.opening.refreshing.iter().any(|r| r.uid == uid) || self.ui.auto_saving.iter().any(|(u, _)| *u == uid) {
+                continue;
+            }
+            let (tx, repaint) = (self.opening.refresh_tx.clone(), ctx.clone());
+            let spawned = std::thread::Builder::new().name("figcraft-refresh".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
+                let _ = tx.send((uid, job.run()));
+                repaint.request_repaint();
+            });
+            match spawned {
+                Ok(_) => self.opening.refreshing.push(Refreshing { uid, path, stamp }),
+                Err(e) => log::warn!("file refresh: couldn't start the worker that reads {path}: {e}"),
+            }
+        }
+        let skip: Vec<u64> = self.opening.refreshing.iter().map(|r| r.uid).collect();
+        let result = self.run("file.refresh", json!({"automatic": true, "skip": skip}));
+        // A decode the command didn't take (it failed before reading them) must not stay pinned.
+        let open: Vec<String> = self.session.docs.iter().filter_map(|d| d.path.clone()).collect();
+        for path in open {
+            self.session.drop_preloaded(&path);
+        }
+        result
     }
 }
 
@@ -301,6 +373,10 @@ fn member_done(app: &mut FigApp, ctx: &Context, id: u64, aborted: bool) {
     // this window's empty tabs once nothing is opening.
     if group.aborted && app.session.restore.last.is_none() && app.session.prefs.session.tabs() > 0 {
         app.session.restore.last = Some(app.session.prefs.session.clone());
+    }
+    if group.aborted {
+        // Nothing restores any more, so the crash guard the person's restore raised comes down.
+        app.services.restoring(false);
     }
     match group.then {
         Some(Waiter::Control(r)) if group.aborted => {

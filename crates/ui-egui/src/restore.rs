@@ -233,6 +233,10 @@ pub struct Restore {
     /// The main window's tab before this frame's live events: a file that arrives from its
     /// server is put in front of it, which is undone unless it is to be in front.
     pub(crate) main_was: Option<u64>,
+    /// The crash-recovery message showing as a toast, not yet in the notification list: a restore
+    /// that finishes while it shows replaces it with a message that has both, else it goes to the
+    /// list once the toast is gone.
+    pub(crate) recovery: Option<String>,
 }
 
 impl FigApp {
@@ -294,22 +298,19 @@ impl FigApp {
 /// The main window's frame begins: put the windows `session.restore` opened the tabs of where
 /// they were, and restored online files that arrived since into theirs.
 pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
+    // The recovery message whose toast is gone without a restore taking it joins the list.
+    if let Some(m) = app.restore.recovery.take_if(|m| app.ui.toast.as_ref().is_none_or(|(shown, _)| shown.as_str() != m.as_str())) {
+        app.ui.notices.push(&m, figcraft_engine::cmd::comment::now_secs());
+    }
     if let Some((placed, missing)) = app.session.restore.placing.take() {
         apply(app, ctx, placed);
         if missing > 0 {
-            // With what is waiting to be said (documents recovered after a crash), not instead.
-            let said = app
-                .ui
-                .toast
-                .take()
-                .filter(|(_, clock)| *clock == ToastClock::Raised)
-                .map(|(m, _)| {
-                    format!(
-                        "{m}
-"
-                    )
-                })
-                .unwrap_or_default();
+            // With what is waiting to be said (documents recovered after a crash), not instead:
+            // the recovery message while it shows, however long, and a toast not drawn yet. One
+            // message remains in the list, the merged one.
+            let recovery = app.restore.recovery.take().filter(|r| app.ui.toast.as_ref().is_some_and(|(shown, _)| shown == r));
+            let merge = app.ui.toast.as_ref().is_some_and(|(shown, clock)| *clock == ToastClock::Raised || recovery.as_ref() == Some(shown));
+            let said = if merge { app.ui.toast.take().map(|(m, _)| format!("{m}\n")).unwrap_or_default() } else { String::new() };
             app.toast(said + crate::i18n::trn("{n} files couldn't be reopened", missing, &[]).as_str());
         }
         app.restore.settles = Some(ctx.input(|i| i.time) + SETTLED_AFTER);

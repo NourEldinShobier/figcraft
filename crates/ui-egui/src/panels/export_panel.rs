@@ -323,13 +323,14 @@ pub(crate) fn setting_params(setting: &ExportSetting) -> Value {
     params
 }
 
-/// The rendered preview, cached per layer, preview-affecting options, and document revision.
+/// The rendered preview, cached per layer, preview-affecting options, and document version.
 #[derive(Clone)]
 struct PreviewTex {
     id: NodeId,
     contents_only: bool,
     include_bounding_box: bool,
-    revision: u64,
+    /// The document version drawn (weakly: its address can't be reused, and a closed file is not kept alive).
+    version: Option<std::sync::Weak<figcraft_doc::Document>>,
     at: f64,
     tex: Option<egui::TextureHandle>,
 }
@@ -381,12 +382,15 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
     if !open {
         return;
     }
-    let revision = app.session.ds().map(|d| d.revision).unwrap_or(0);
+    // Per document version, not per revision: panning and selecting bump the revision.
+    let version = app.session.ds().ok().map(|d| d.doc.clone());
     let now = ui.input(|i| i.time);
     let cache_id = Id::unique("export_preview_tex");
     let cached: Option<PreviewTex> = ui.data(|d| d.get_temp(cache_id));
     let same_opts = |c: &PreviewTex| c.id == id && c.contents_only == setting.contents_only && c.include_bounding_box == setting.include_bounding_box;
-    let stale = cached.as_ref().is_none_or(|c| !same_opts(c) || c.revision != revision);
+    let stale = cached
+        .as_ref()
+        .is_none_or(|c| !same_opts(c) || c.version.as_ref().map(std::sync::Weak::as_ptr) != version.as_ref().map(std::sync::Arc::as_ptr));
     let due = cached.as_ref().is_none_or(|c| !same_opts(c) || now - c.at >= PREVIEW_REFRESH);
     let tex = match cached {
         Some(c) if !stale || !due => {
@@ -405,7 +409,7 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
                         id,
                         contents_only: setting.contents_only,
                         include_bounding_box: setting.include_bounding_box,
-                        revision,
+                        version: version.as_ref().map(std::sync::Arc::downgrade),
                         at: now,
                         tex: tex.clone(),
                     },

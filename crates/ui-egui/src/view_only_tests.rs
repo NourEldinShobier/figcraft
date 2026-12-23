@@ -26,7 +26,15 @@ fn two_frames() -> (Vec<u8>, NodeId, NodeId) {
 fn viewer(contents: Result<Vec<u8>, String>, start: Option<&str>) -> Ui {
     let mut u = Ui::new(Session::empty());
     crate::view_only::open(&mut u.app, "Proto.figcraft", Box::pin(std::future::ready(contents)), start.map(str::to_string));
-    u.frames(8, Vec::new);
+    // The file is read and decoded on a worker: frames until it is done, then a few more to present it.
+    for _ in 0..4000 {
+        u.frame(Vec::new());
+        if u.app.opening.is_empty() && u.app.ui.pending_opens.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    u.frames(4, Vec::new);
     u
 }
 

@@ -109,14 +109,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.save",
             "Save",
-            "{path?, overwrite? (replace what another app wrote to the file since it was opened or saved: without it that save is refused)} (programmatic saves need a path the first time); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
+            "{path?, overwrite? (replace what another app wrote to the file since it was opened or saved: without it that save is refused; for an AI agent saving onto another existing .figcraft: replace the saved versions and branches that file holds, without it that save is refused)} (programmatic saves need a path the first time); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
             false,
             save
         ),
         spec!(
             "file.saveAs",
             "Save as",
-            "{path | data: true (no path: returns the file as base64 `data` with its `name`, for a download)} (no extension adds .figcraft); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
+            "{path | data: true (no path: returns the file as base64 `data` with its `name`, for a download), overwrite? (an AI agent saving onto another existing .figcraft: replace the saved versions and branches that file holds, without it that save is refused)} (no extension adds .figcraft); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
             false,
             save_as
         ),
@@ -538,6 +538,13 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = refusal {
         return Err(EngineError::Disabled("file.close".into(), format!("document {} stays open: {why}", ds.uid)));
     }
+    // Not even `force` lets an agent drop edits the user made: they are saved first.
+    if me.is_some() && dirty && ds.user_touched {
+        return Err(EngineError::Disabled(
+            "file.close".into(),
+            format!("document {} has unsaved changes the user made: run file.save first, or leave it open for the user", ds.uid),
+        ));
+    }
     if dirty && !boolean(p, "force").unwrap_or(false) {
         s.request_ui("dialog.unsaved", json!({"index": i}));
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
@@ -558,6 +565,8 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     if idle { Ok(json!({"closed": true})) } else { ok() }
 }
 
+#[cfg(test)]
+mod agent_guard_tests;
 #[cfg(test)]
 mod open_job_tests;
 #[cfg(test)]

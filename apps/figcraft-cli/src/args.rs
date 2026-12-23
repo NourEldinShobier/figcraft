@@ -271,6 +271,10 @@ pub struct RunArgs {
     /// Allow --out to be the --in file, replacing it
     #[arg(long, requires_all = ["input", "out"])]
     pub in_place: bool,
+    /// Replace the --in file even when it changed on disk since this run loaded it (a .figcraft
+    /// file the app auto-saved); without it nothing is written then
+    #[arg(long, requires_all = ["input", "out"])]
+    pub overwrite: bool,
     /// Write nothing and fail (exit 1, listing why) when --out would leave out or change content.
     /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]

@@ -54,8 +54,6 @@ pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
     revision: u64,
-    /// The file's stamp when the snapshot was taken, for the changed-on-disk guard of a write on another thread.
-    on_disk: Option<crate::file_access::Stamp>,
     doc: Arc<Document>,
     /// The document as last saved when the snapshot was taken: another save since makes it stale.
     saved: Arc<Document>,
@@ -70,8 +68,7 @@ impl FileSnapshot {
             uid: ds.uid,
             path: ds.path.clone(),
             revision: ds.revision,
-            on_disk: ds.on_disk.clone(),
-            doc: ds.doc.clone(),
+            doc: committed_doc(ds),
             saved: ds.saved_doc.clone(),
             page: ds.page,
             versions: ds.versions.clone(),
@@ -121,17 +118,7 @@ impl FileSnapshot {
         Ok(self.saved_as_of(s))
     }
 
-    /// The slow, session-free half of [`save`](Self::save), for another thread: the changed-on-disk
-    /// guard against the file as it was when the snapshot was taken, the write, and the file's new
-    /// stamp. Hand it to [`written`](Self::written) on the session's thread.
-    pub fn write_off_thread(&self, bytes: &[u8]) -> Result<Option<crate::file_access::Stamp>> {
-        let path = self.path.as_deref().ok_or(EngineError::NoDocument)?;
-        refuse_overwriting_changes(self.on_disk.as_ref(), path)?;
-        write(path, bytes)?;
-        Ok(crate::library::stat(path).ok())
-    }
-
-    /// Record the write of [`write_off_thread`](Self::write_off_thread): as [`save`](Self::save),
+    /// Record the write of [`PreparedNativeSave::write_auto_save`]: as [`save`](Self::save),
     /// the file is saved as of the snapshot and later edits stay unsaved; false (nothing recorded)
     /// when the document was closed, saved, reverted or given another path since.
     pub fn written(self, s: &mut Session, stamp: Option<crate::file_access::Stamp>) -> bool {
@@ -191,6 +178,13 @@ impl FileSnapshot {
         }
         true
     }
+}
+
+/// The document a save writes: while a gesture (a drag) is under way the tab shows an uncommitted
+/// preview, so the file gets the document the gesture started from. The tab then keeps its preview
+/// and stays unsaved against it.
+fn committed_doc(ds: &DocState) -> Arc<Document> {
+    ds.interaction.as_ref().map_or_else(|| ds.doc.clone(), |i| i.doc.clone())
 }
 
 fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
@@ -378,7 +372,7 @@ impl PreparedNativeSave {
     /// The snapshot of `ds` saved to `path` (whose checks passed), with the images it needs from
     /// the file it replaces pinned.
     fn of(ds: &mut DocState, path: String, overwrite: bool) -> Result<Self> {
-        let before = ds.doc.clone();
+        let before = committed_doc(ds);
         let snapshot = named_snapshot(ds, &path);
         let live = figcraft_format::collect_live_images(&snapshot.doc, &snapshot.versions, &snapshot.branches);
         let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
@@ -387,10 +381,32 @@ impl PreparedNativeSave {
         Ok(Self { snapshot, path, before, extra_stores, on_disk, gate: Arc::new(std::sync::Mutex::new(true)) })
     }
 
+    /// The auto-save of `ds` to its own file (its `due` checks passed), with what the explicit save
+    /// does on the session's thread (the images the file needs pinned, the stamp it must still have). Write
+    /// it with [`write_auto_save`](Self::write_auto_save) on another thread.
+    pub fn for_auto_save(ds: &mut DocState) -> Result<Self> {
+        let path = ds.path.clone().ok_or(EngineError::NoDocument)?;
+        Self::of(ds, path, false)
+    }
+
+    /// [`write`](Self::write) for an auto-save: the snapshot comes back with the file's new stamp
+    /// (or why it wasn't written), for [`FileSnapshot::written`] on the session's thread.
+    pub fn write_auto_save(self) -> (FileSnapshot, Result<Option<crate::file_access::Stamp>>) {
+        let written = self.write_file();
+        let stamp = written.map(|_| crate::library::stat(&self.path).ok());
+        (self.snapshot, stamp)
+    }
+
     /// Render the thumbnail and write the file atomically (any thread).
     pub fn write(self) -> Result<CompletedNativeSave> {
+        let written = self.write_file()?;
+        Ok(CompletedNativeSave { prepared: self, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
+    }
+
+    /// The bytes written to the file.
+    fn write_file(&self) -> Result<u64> {
         let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path));
-        let written = crate::file_access::save_native_file(
+        crate::file_access::save_native_file(
             &self.path,
             &doc_to_save,
             thumb.as_deref(),
@@ -409,8 +425,7 @@ impl PreparedNativeSave {
                 refuse_overwriting_changes(self.on_disk.as_ref(), &self.path)?;
                 Ok(open)
             },
-        )?;
-        Ok(CompletedNativeSave { prepared: self, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
+        )
     }
 }
 
@@ -473,6 +488,20 @@ fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Resu
     if !overwrite && ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path)) {
         refuse_overwriting_changes(ds.on_disk.as_ref(), path)?;
     }
+    // An agent saving onto another file would silently replace the versions and branches it holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if s.caller_label().is_some()
+            && !overwrite
+            && !ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path))
+            && crate::file_access::allow(path, crate::file_access::Access::Read).is_ok_and(|read| figcraft_format::archive_has_history(&read))
+        {
+            return Err(EngineError::Other(format!(
+                "{} wasn't saved: that file holds saved versions or branches, and saving over it would delete them. Pass overwrite:true to replace it, or choose another path.",
+                file_stem(path)
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -499,12 +528,13 @@ pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
+    let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
     match string(p, "path") {
         Some(mut path) => {
             if ext(&path).is_empty() {
                 path.push_str(".figcraft");
             }
-            save_to(s, Some(path), false)
+            save_to(s, Some(path), overwrite)
         }
         None if wants_data(p) => save_to(s, None, false),
         None => {

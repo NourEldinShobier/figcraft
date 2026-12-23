@@ -2165,7 +2165,11 @@ the tab in front. Headless sessions take it too.
   `stale: you read revision N, the document is at M (k commands since)` plus the labels of the
   latest undo steps, so an agent working from old context re-reads. A guarded call that succeeds
   returns the new `rev` to chain the next one. `ifRev` guards one document: not with `documents`.
-  An app from before `doc.revision` cannot check it and says so.
+  An app from before `doc.revision` cannot check it and says so. The check is made twice: before
+  the call, and again by the app in the same turn as the command (`expectRev` on `engine.execute`,
+  compared before the command runs), so an edit that lands in between is refused with the same
+  `stale` message instead of being overwritten. The `rev` of a guarded success is the one the app
+  reports for that same call. An app from before `expectRev` ignores it and keeps the first check only.
 - **Cancelling.** With the stdio server a client's `notifications/cancelled` drops the request it
   names if that has not started (no reply is sent). A request already running cannot be interrupted:
   the backend call blocks until the app answers. `diagnostics` reports `requests`: the request it
@@ -2187,8 +2191,15 @@ should not depend on which tab is in front.
   `screenshot {window}`). `open_file {focus: true}` also switches the window to the file. A
   `document` argument wins over the target. `use_document {document}` sets the target to another
   open file (id, path or name), `use_document {document: null}` clears it so calls act on the file
-  in front again. If the target tab is closed, the next failing call clears it and says so. The
-  target is also cleared when the server attaches to the app again. Headless sessions have no tabs
+  in front again. If the target tab is closed, reloaded or reverted, the next failing call clears
+  it and says so. After a target the agent chose was lost, reads go on in the file in
+  front with a notice, and the next write is refused once, naming the lost document by its title and asking for
+  `use_document`, `open_file` or a `document` param; repeating it then writes to the file in front.
+  A session that never chose a target is not affected. When the app restarts (it makes a new
+  control token) its document numbers start over: the target is cleared, a call that named an old
+  number is not sent, and the next result says so. Paths given to `export_many {dir}`, `export
+  {path}`, `save_file` and `open_file` are made absolute by the server, since the app resolves
+  relative ones against its own folder; URLs and `figcraft:` links are left as they are. Headless sessions have no tabs
   to protect: `open_file` activates the file there. `diagnostics` reports `target`.
 - **Several documents in one call.** `find_nodes`, `set_properties`, `run_command` and `get_nodes`
   take `documents`: `"all"` or a list of document ids (at most 100, not together with

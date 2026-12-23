@@ -409,8 +409,8 @@ impl Session {
                     let was_dirty = ds.is_dirty();
                     // Undo is per user from now on: earlier whole-document steps would revert
                     // others' edits.
-                    ds.history.undo.clear();
-                    ds.history.redo.clear();
+                    ds.history.cut_undo(0);
+                    ds.history.clear_redo();
                     ds.doc_mut().set_client_id(client.id());
                     if !was_dirty {
                         ds.mark_saved();
@@ -428,8 +428,8 @@ impl Session {
                 if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                     // Undo is per user from now on: earlier whole-document steps would revert
                     // others' edits.
-                    ds.history.undo.clear();
-                    ds.history.redo.clear();
+                    ds.history.cut_undo(0);
+                    ds.history.clear_redo();
                     if !was_dirty {
                         ds.mark_saved();
                     }

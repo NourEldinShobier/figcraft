@@ -18,7 +18,7 @@ fn brush(preset: &str) -> Brush {
 }
 
 fn props(weight: f64, b: &Brush) -> StrokeProps {
-    StrokeProps { weight, align: StrokeAlign::Center, brush: Some(b.clone()), ..Default::default() }
+    StrokeProps { weight, align: StrokeAlign::Center, brush: Some(Box::new(b.clone())), ..Default::default() }
 }
 
 /// What a brush paints stays within half [`StrokeProps::max_weight`] of the path, which the

@@ -184,6 +184,14 @@ JSON or the gradient shorthand `{"type":"linearGradient","stops":["#hex","#hex"]
 (as in `docs/mcp.md`). A parameter the command's doc (`engine.commands`) doesn't list is an error
 naming it and the ones it takes, never ignored; `ids` and `id` are always taken.
 
+`expectRev` (a non-negative integer, next to `command`; optional) is the `revision` (`doc.revision`) the
+caller last read. The app compares it with the document's revision under the same lock as the
+command, before running it: another revision refuses the command with `stale: expected revision N,
+the document is at M` and changes nothing. Only a request that carries `expectRev` gets the answer
+`{"$rev": revision after the command, "result": ...}`; without it the answer is the plain result. An
+app from before `expectRev` ignores the field and answers plain, so a caller must take both shapes.
+The headless MCP session does the same.
+
 `agent` (a string, next to `command`) runs the command for an AI agent of that name, as the MCP
 server does with its client's name: comments it makes are signed "<agent> (agent)" ("AI agent" for
 an empty name), marked `"agent": true`, and keep their own read state. Without it the command acts

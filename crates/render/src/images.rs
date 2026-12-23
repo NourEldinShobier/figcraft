@@ -92,10 +92,10 @@ impl PixmapCache {
         self.bytes = self.bytes.saturating_add(size);
     }
 
-    /// [`Self::insert`] within [`MAX_CACHED_BYTES`], marking `p` approximate when made for `from`
+    /// [`Self::insert`] within `max_bytes`, marking `p` approximate when made for `from`
     /// [`Reuse::AnyLarger`] (the canvas).
-    fn insert_for(&mut self, key: Key, p: Arc<Pixmap>, from: Reuse) {
-        self.insert(key.clone(), p, MAX_CACHED_BYTES);
+    fn insert_for(&mut self, key: Key, p: Arc<Pixmap>, from: Reuse, max_bytes: u64) {
+        self.insert(key.clone(), p, max_bytes);
         if from == Reuse::AnyLarger {
             self.approx.insert(key);
         }
@@ -589,7 +589,7 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
     }
     if let Some(p) = image_stats::time(Step::FromLarger, || from_larger(&key, data, from)) {
         let p = Arc::new(p);
-        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from);
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from, MAX_CACHED_BYTES);
         return Some(p);
     }
     // Each step of an adjustment being dragged is a new set of filters, and decoding the image
@@ -823,11 +823,43 @@ pub fn decode_frames(bytes: &[u8]) -> Option<Vec<(Pixmap, f64)>> {
 }
 
 type AnimKey = (String, [i32; 7], ColorProfile);
-type AnimCache = HashMap<AnimKey, Option<Arc<Animation>>>;
+/// The cached animations, each with when it was last used (a tick of `used`).
+#[derive(Default)]
+struct AnimCache {
+    map: HashMap<AnimKey, (Option<Arc<Animation>>, u64)>,
+    used: u64,
+}
+
+impl AnimCache {
+    fn get(&mut self, key: &AnimKey) -> Option<Option<Arc<Animation>>> {
+        self.used += 1;
+        let used = self.used;
+        self.map.get_mut(key).map(|(a, last)| {
+            *last = used;
+            a.clone()
+        })
+    }
+
+    /// Cache `a` under `key`, first dropping the least recently used animations while the
+    /// cache would pass `max_bytes` (or 256 entries). `a` itself is never dropped.
+    fn insert(&mut self, key: AnimKey, a: Option<Arc<Animation>>, max_bytes: u64) {
+        self.map.remove(&key);
+        let mut held: u64 = self.map.values().filter_map(|(a, _)| a.as_ref()).map(|a| a.bytes()).sum();
+        let add = a.as_ref().map_or(0, |a| a.bytes());
+        while held + add > max_bytes || self.map.len() >= 256 {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k.clone()) else { break };
+            if let Some((Some(gone), _)) = self.map.remove(&oldest) {
+                held = held.saturating_sub(gone.bytes());
+            }
+        }
+        self.used += 1;
+        self.map.insert(key, (a, self.used));
+    }
+}
 
 fn anim_cache() -> &'static Mutex<AnimCache> {
     static C: OnceLock<Mutex<AnimCache>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+    C.get_or_init(|| Mutex::new(AnimCache::default()))
 }
 
 /// The animated GIF `hash`'s frames for `filters` and `profile`, decoded on first use and cached;
@@ -835,7 +867,7 @@ fn anim_cache() -> &'static Mutex<AnimCache> {
 pub fn animation(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile) -> Option<Arc<Animation>> {
     let key = (hash.to_string(), fkey(filters), profile);
     if let Some(a) = anim_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-        return a.clone();
+        return a;
     }
     let bytes = data?.bytes()?;
     let a = decode_frames(&bytes).map(|frames| {
@@ -850,12 +882,7 @@ pub fn animation(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, p
             .unzip();
         Arc::new(Animation { frames, ends })
     });
-    let mut c = anim_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let held: u64 = c.values().flatten().map(|a| a.bytes()).sum();
-    if held + a.as_ref().map_or(0, |a| a.bytes()) > MAX_CACHED_ANIMATION_BYTES || c.len() > 256 {
-        c.clear();
-    }
-    c.insert(key, a.clone());
+    anim_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, a.clone(), MAX_CACHED_ANIMATION_BYTES);
     a
 }
 
@@ -1162,6 +1189,9 @@ pub fn pad(pm: &Pixmap) -> Option<Pixmap> {
     Some(out)
 }
 
+/// The most bytes the padded copies take (the decoded cache has its own [`MAX_CACHED_BYTES`]).
+const MAX_PADDED_BYTES: u64 = 128 << 20;
+
 fn padded_cache() -> &'static Mutex<PixmapCache> {
     static C: OnceLock<Mutex<PixmapCache>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(PixmapCache::default()))
@@ -1177,6 +1207,37 @@ pub fn padded(hash: &str, filters: &ImageFilters, profile: ColorProfile, pm: &Pi
         return Some(p);
     }
     let out = Arc::new(pad(pm)?);
-    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, out.clone(), from);
+    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, out.clone(), from, MAX_PADDED_BYTES);
     Some(out)
+}
+
+#[cfg(test)]
+mod anim_cache_tests {
+    use super::*;
+
+    fn animation(side: u32) -> Option<Arc<Animation>> {
+        let frame = Arc::new(Pixmap::new(side, side)?);
+        Some(Arc::new(Animation { frames: vec![frame], ends: vec![0.1] }))
+    }
+
+    fn key(name: &str) -> AnimKey {
+        (name.to_string(), [0; 7], ColorProfile::Srgb)
+    }
+
+    #[test]
+    fn the_animation_cache_drops_the_least_recently_used_and_keeps_the_new_one() {
+        let one = animation(8).map_or(0, |a| a.bytes());
+        let mut c = AnimCache::default();
+        c.insert(key("a"), animation(8), one * 2);
+        c.insert(key("b"), animation(8), one * 2);
+        // `a` is used again, so `b` is the oldest.
+        assert!(c.get(&key("a")).is_some());
+        c.insert(key("c"), animation(8), one * 2);
+        assert!(c.get(&key("b")).is_none(), "the least recently used goes");
+        assert!(c.get(&key("a")).is_some());
+        assert!(c.get(&key("c")).is_some());
+        // One animation bigger than the whole budget is still kept.
+        c.insert(key("big"), animation(32), one * 2);
+        assert!(c.get(&key("big")).is_some());
+    }
 }

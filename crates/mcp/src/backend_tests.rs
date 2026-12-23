@@ -61,8 +61,16 @@ fn a_new_token_is_counted_as_a_restart_and_sent_with_the_next_request() {
     assert_eq!(a.restarts(), 0);
     a.adopt_token(old.clone());
     assert_eq!(a.restarts(), 0, "the same token is not a restart");
+    a.set_target(Some(json!(3)));
+    a.set_target_memo(Some(json!({"label": "Old", "lost": false})));
+    assert_eq!(a.notice(), None);
     a.adopt_token(new.clone());
     assert_eq!(a.restarts(), 1);
+    // Document numbers start over: the old target would name another file.
+    assert_eq!(a.target(), None);
+    assert_eq!(a.target_memo(), None);
+    assert!(a.notice().is_some_and(|n| n.contains("restarted") && n.contains("use_document")));
+    assert_eq!(a.notice(), None, "told once");
     a.call("engine.commands", json!({})).unwrap();
     assert_eq!(app.join().unwrap(), json!(new), "the request carries the new token");
 }

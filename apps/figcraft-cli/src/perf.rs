@@ -350,6 +350,11 @@ pub fn open(path: &std::path::Path, io: &mut Io) -> CliResult<i32> {
     for (name, nodes) in &pages {
         outln!(io, "page {nodes} nodes: {name}");
     }
+    // FIGCRAFT_OPEN_HOLD_SECS keeps the file open that long, so memory can be read once the
+    // background spill of the saved versions has finished.
+    if let Some(secs) = std::env::var("FIGCRAFT_OPEN_HOLD_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
     drop(state);
     Ok(0)
 }

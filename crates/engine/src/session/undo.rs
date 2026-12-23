@@ -9,9 +9,11 @@ struct GroupDocCheckpoint {
     selection: Vec<NodeId>,
     page: NodeId,
     undo_len: usize,
-    /// An undo inside pops undo steps; a failed group has to bring them back.
-    undo: Vec<HistoryEntry>,
-    redo: Vec<HistoryEntry>,
+    /// Where the history's change log stood: an undo inside pops undo steps and an edit clears
+    /// redo, and a failed group has to bring them back ([`History::rewind`]).
+    log_mark: usize,
+    /// The saved layer lists: `command.each` moves its cursor, a failed group puts it back.
+    id_lists: std::collections::BTreeMap<String, Vec<NodeId>>,
     limit: usize,
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
@@ -163,7 +165,7 @@ impl Session {
             }
             return Ok(changed);
         }
-        let Some(e) = ds.history.undo.pop() else { return Ok(false) };
+        let Some(e) = ds.history.pop_undo() else { return Ok(false) };
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
@@ -178,7 +180,7 @@ impl Session {
         };
         ds.doc = e.doc;
         cmd::facilitate::keep(&redo.doc, &mut ds.doc);
-        ds.history.redo.push(redo);
+        ds.history.push_redo(redo);
         ds.selection = e.selection;
         if ds.doc.pages.contains(&e.page) {
             ds.page = e.page;
@@ -220,7 +222,7 @@ impl Session {
             }
             return Ok(changed);
         }
-        let Some(e) = ds.history.redo.pop() else { return Ok(false) };
+        let Some(e) = ds.history.pop_redo() else { return Ok(false) };
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
@@ -235,7 +237,9 @@ impl Session {
         };
         ds.doc = e.doc;
         cmd::facilitate::keep(&undo.doc, &mut ds.doc);
-        ds.history.undo.push(undo);
+        // The step weighs what it changes now (the document it restores may have been adjusted above).
+        ds.weigh_step(&undo.doc);
+        ds.history.push_undo_entry(undo);
         ds.selection = e.selection;
         if ds.doc.pages.contains(&e.page) {
             ds.page = e.page;
@@ -359,6 +363,7 @@ impl Session {
         for ds in &before.docs {
             self.live_hold(ds.uid, false);
         }
+        let uids: Vec<u64> = before.docs.iter().map(|d| d.uid).collect();
 
         if result.is_err() {
             self.restore_group_checkpoint(before, label.is_none());
@@ -372,7 +377,7 @@ impl Session {
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
                         changed.push((saved.uid, saved.doc.clone(), saved.selection.clone(), saved.page));
                     }
-                    ds.history.undo.truncate(saved.undo_len);
+                    ds.history.cut_undo(saved.undo_len);
                 }
             }
             if let Some(label) = label {
@@ -385,6 +390,16 @@ impl Session {
                         e.kind = "batch";
                     }
                 }
+            }
+        }
+        for uid in uids {
+            // A tab the group closed waits in the stash: it counts the group out too.
+            let tab = match self.docs.iter().position(|ds| ds.uid == uid) {
+                Some(i) => self.docs.get_mut(i),
+                None => self.closed_in_group.iter_mut().find(|ds| ds.uid == uid),
+            };
+            if let Some(ds) = tab {
+                ds.history.end_log();
             }
         }
         if at_root {
@@ -406,16 +421,16 @@ impl Session {
     fn group_checkpoint(&mut self, own_step: bool) -> GroupCheckpoint {
         let docs = self
             .docs
-            .iter()
+            .iter_mut()
             .map(|ds| GroupDocCheckpoint {
                 uid: ds.uid,
                 doc: ds.doc.clone(),
                 selection: ds.selection.clone(),
                 page: ds.page,
                 undo_len: ds.history.undo.len(),
-                undo: ds.history.undo.clone(),
-                // An edit inside clears redo; a failed group has to bring it back.
-                redo: ds.history.redo.clone(),
+                // Not a copy of both stacks: what the group does to them is logged from here.
+                log_mark: ds.history.begin_log(),
+                id_lists: ds.id_lists.clone(),
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
@@ -456,11 +471,11 @@ impl Session {
         }
         for saved in before.docs {
             if let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) {
-                ds.history.redo = saved.redo;
+                ds.history.rewind(saved.log_mark);
                 ds.doc = saved.doc;
                 ds.selection = saved.selection;
                 ds.page = saved.page;
-                ds.history.undo = saved.undo;
+                ds.id_lists = saved.id_lists;
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;

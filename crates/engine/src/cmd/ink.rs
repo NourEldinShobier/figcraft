@@ -15,6 +15,8 @@ const SCALE: f64 = 2.0;
 const MAX_SIDE: f64 = 4096.0;
 /// Alpha (of 255) from which a pixel counts as ink.
 const INK: u8 = 16;
+/// Most layers one call measures (each is a render).
+const MAX_IDS: usize = 500;
 
 /// The frame's gaps `[left, right, top, bottom]` in page units, `None` when nothing is drawn in it.
 fn gaps(doc: &Document, id: NodeId) -> Result<Option<[f64; 4]>> {
@@ -54,27 +56,38 @@ fn measure_ink(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => num(p, "tolerance").filter(|t| *t >= 0.0).ok_or_else(|| bad(CMD, "`tolerance` must be a number, 0 or more"))?,
     };
     let ids = req_targets(CMD, s, p)?;
+    if ids.len() > MAX_IDS {
+        return Err(bad(CMD, format!("{} layers given, at most {MAX_IDS} per call: split `ids` into several calls", ids.len())));
+    }
     let doc = s.doc()?;
+    let mut first_error = None;
     let results = ids
         .into_iter()
-        .map(|id| {
-            Ok(match gaps(doc, id)? {
-                Some([left, right, top, bottom]) => {
-                    let unequal = (left - right).abs() > tolerance || (top - bottom).abs() > tolerance;
-                    json!({"id": id, "left": left, "right": right, "top": top, "bottom": bottom, "unequal": unequal})
-                }
-                None => json!({"id": id, "empty": true, "unequal": false}),
-            })
+        .map(|id| match gaps(doc, id) {
+            Ok(Some([left, right, top, bottom])) => {
+                let unequal = (left - right).abs() > tolerance || (top - bottom).abs() > tolerance;
+                json!({"id": id, "left": left, "right": right, "top": top, "bottom": bottom, "unequal": unequal})
+            }
+            Ok(None) => json!({"id": id, "empty": true, "unequal": false}),
+            // One layer that can't be measured doesn't fail the rest.
+            Err(e) => {
+                let error = e.to_string();
+                first_error.get_or_insert(e);
+                json!({"id": id, "error": error})
+            }
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"results": results}))
+        .collect::<Vec<_>>();
+    match first_error {
+        Some(e) if results.iter().all(|r| r.get("error").is_some()) => Err(e),
+        _ => Ok(json!({"results": results})),
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "measure.ink",
         "Measure visible padding",
-        "{ids?, tolerance? (default 1)} → {results: [{id, left, right, top, bottom, unequal}]}  the gap from each edge of the frame to what is visibly drawn inside it, from rendered pixels, without the frame's own fill, stroke and effects; unequal: left/right or top/bottom differ by more than tolerance; {id, empty: true} when nothing is drawn",
+        "{ids?, tolerance? (default 1)} → {results: [{id, left, right, top, bottom, unequal}]}  the gap from each edge of the frame to what is visibly drawn inside it, from rendered pixels, without the frame's own fill, stroke and effects; unequal: left/right or top/bottom differ by more than tolerance; {id, empty: true} when nothing is drawn; {id, error} for a layer that can't be measured (the call fails only when no layer could be); at most 500 ids per call",
         false,
         measure_ink
     )]

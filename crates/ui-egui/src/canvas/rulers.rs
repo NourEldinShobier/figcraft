@@ -6,7 +6,7 @@ use super::{Align2, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, P
 /// layers and, inside sections whose contents show, their visible children (sections nest). A
 /// section comes after its children, so its title pill draws over (and takes clicks from) the
 /// labels of frames near its top-left (#1150).
-pub(super) fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
+fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
     fn walk(doc: &Document, id: NodeId, depth: usize, out: &mut Vec<NodeId>) {
         let Some(n) = doc.node(id) else { return };
         for c in &n.children {
@@ -23,6 +23,23 @@ pub(super) fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     walk(doc, page, 0, &mut out);
     out
+}
+
+/// [`boards`] of `page`, kept per document version and page: a frame is not walked again while
+/// the view only pans, zooms or selects. The document is held weakly (its allocation, so its address can't be reused): a closed file is not kept alive.
+pub(super) fn cached_boards(ctx: &egui::Context, doc: &std::sync::Arc<Document>, page: NodeId) -> std::sync::Arc<Vec<NodeId>> {
+    type Slot = Option<(std::sync::Weak<Document>, NodeId, std::sync::Arc<Vec<NodeId>>)>;
+    let slot_id = egui::Id::unique("canvas_boards");
+    let slot: Slot = ctx.data(|d| d.get_temp(slot_id));
+    if let Some((d, p, v)) = slot
+        && std::ptr::eq(d.as_ptr(), std::sync::Arc::as_ptr(doc))
+        && p == page
+    {
+        return v;
+    }
+    let list = std::sync::Arc::new(boards(doc, page));
+    ctx.data_mut(|d| d.insert_temp::<Slot>(slot_id, Some((std::sync::Arc::downgrade(doc), page, list.clone()))));
+    list
 }
 
 /// A frame's or section's handoff status as its badge says it, with the badge colour ("Changed"

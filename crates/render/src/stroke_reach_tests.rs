@@ -33,9 +33,9 @@ fn a_stroke_with_corners_paints_within_its_bounds() {
     let strokes: [(&str, Style); 4] = [
         ("square dash ends", |n| (n.stroke.dashes, n.stroke.dash_cap) = (vec![30.0, 30.0], Some(StrokeCap::Square))),
         ("short square dashes", |n| (n.stroke.dashes, n.stroke.dash_cap) = (vec![1.0, 7.0], Some(StrokeCap::Square))),
-        ("the ink brush", |n| n.stroke.brush = Some(Brush::new("ink"))),
+        ("the ink brush", |n| n.stroke.brush = Some(Box::new(Brush::new("ink")))),
         ("a thinned scatter brush", |n| {
-            n.stroke.brush = Some(Brush { scatter: 1.0, ..Brush::new("dots") });
+            n.stroke.brush = Some(Box::new(Brush { scatter: 1.0, ..Brush::new("dots") }));
             n.stroke.width_profile = Some(WidthProfile::new([(0.0, 0.5), (1.0, 0.5)]));
         }),
     ];

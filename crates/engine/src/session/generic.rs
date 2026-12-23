@@ -75,6 +75,103 @@ fn dry_run_refusal(id: &str, params: &Value) -> Option<String> {
     find_command(id).filter(|spec| !spec.history).map(|_| format!("dryRun is not available for {id}"))
 }
 
+/// Commands that are not undo steps and only read the document (or the file's settings), so a
+/// preview runs them (besides [`cmd::READ_ONLY`], the selection and view prefixes).
+const PREVIEW_READS: &[&str] = &[
+    "a11y.audit",
+    "a11y.checkAlt",
+    "a11y.checkContrast",
+    "a11y.checkNonText",
+    "a11y.checkTargets",
+    "a11y.contrast",
+    "a11y.readingOrder",
+    "annotation.categories",
+    "annotation.list",
+    "app.actions",
+    "board.mindMapOutline",
+    "board.templates",
+    "board.timerState",
+    "board.voteResults",
+    "branch.list",
+    "branch.review",
+    "changeset.list",
+    "check.changes",
+    "comment.list",
+    "comment.people",
+    "component.list",
+    "component.properties",
+    "design.assert",
+    "design.audit",
+    "design.rules",
+    "devMode.measurements",
+    "devResource.list",
+    "ds.index",
+    "edit.findStep",
+    "family.list",
+    "frame.presets",
+    "guide.select",
+    "history.hash",
+    "icons.libraries",
+    "image.presets",
+    "instance.exposed",
+    "layout.previewWidths",
+    "library.check",
+    "library.list",
+    "library.updates",
+    "library.usage",
+    "list.all",
+    "list.get",
+    "lock.list",
+    "measure.distances",
+    "measure.ink",
+    "measure.padding",
+    "page.list",
+    "page.select",
+    "paint.documentColors",
+    "plugin.list",
+    "proto.evaluate",
+    "responsive.list",
+    "scope.get",
+    "shapeBuilder.regions",
+    "style.list",
+    "template.list",
+    "text.fonts",
+    "text.missingFonts",
+    "text.usedFonts",
+    "variable.list",
+    "visual.diff",
+    "widget.list",
+];
+
+/// Why a step can't be run in a preview (or counted by a real run that is rolled back): it is not an
+/// undo step, so rolling back would not undo it, and it is not one of the harmless ones that only
+/// read or move the selection. `dry_run_refusal`'s check, minus those.
+pub(crate) fn preview_refusal(id: &str, params: &Value) -> Option<String> {
+    match id {
+        "script.run" | "instances.fill" => return None,
+        "command.each" => {
+            let inner = params.get("command").and_then(Value::as_str)?;
+            return preview_refusal(inner, params.get("params").unwrap_or(&Value::Null));
+        }
+        "command.batch" => {
+            return params.get("commands").and_then(Value::as_array).into_iter().flatten().find_map(|step| {
+                let step_id = step.get("command").and_then(Value::as_str)?;
+                preview_refusal(step_id, step.get("params").unwrap_or(&Value::Null))
+            });
+        }
+        _ => {}
+    }
+    dry_run_refusal(id, params)?;
+    // An export that names where to write puts files on disk; one without just returns them.
+    let writes = (cmd::READ_ONLY.contains(&id) || id.starts_with("file.export") || id.starts_with("export."))
+        && ["dir", "path"].iter().any(|k| params::get(params, k).is_some());
+    let harmless = !writes
+        && (cmd::READ_ONLY.contains(&id)
+            || PREVIEW_READS.contains(&id)
+            || ["select.", "selection.", "view.", "batch.", "inspect.", "doc."].iter().any(|p| id.starts_with(p)));
+    (!harmless).then(|| format!("a preview can't run {id}: it acts outside the document (a file, a library, a setting) and can't be rolled back. Run it on its own, or leave it out of the preview"))
+}
+
 impl Session {
     /// [`Session::execute`] for params that hold a generic parameter (see [`has_generic`]): the
     /// command runs with those removed, and `ids` set when `where` or `list` named its layers.
@@ -169,12 +266,16 @@ impl Session {
         if let Some((uid, selection, page)) = kept
             && let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid)
         {
+            // A pure read leaves them where they were: other agents' `ifRev` stays valid.
+            let moved = ds.selection != selection || (ds.page != page && ds.doc.pages.contains(&page));
             if ds.doc.pages.contains(&page) {
                 ds.page = page;
             }
             ds.selection = selection;
             ds.clean_selection();
-            ds.revision += 1;
+            if moved {
+                ds.revision += 1;
+            }
         }
 
         let mut value = result?;
@@ -193,8 +294,10 @@ impl Session {
     /// Run a mutating command under `maxAffected` (a dry run counts the layers first; more than
     /// `max` is refused unless `confirm`) and, with `with`, summarise what it changed.
     fn run_guarded(&mut self, id: &str, params: &Value, max: Option<usize>, confirm: bool, with: bool) -> Result<(Value, Option<Value>)> {
+        let capped = max.filter(|_| !confirm);
         // A batch with a step that cannot be rolled back (a save, say) is not run twice.
-        if let Some(max) = max.filter(|_| !confirm && dry_run_refusal(id, params).is_none()) {
+        let undoable = dry_run_refusal(id, params).is_none();
+        if let Some(max) = capped.filter(|_| undoable) {
             let (_, before, after) = self.dry_run_docs(id, params)?;
             let a = safety::affected(&before, &after);
             if a.count() > max {
@@ -203,7 +306,61 @@ impl Session {
         }
         let before = self.ds().ok().map(|d| (d.uid, d.doc.clone()));
         let targets = params::targets(self, params);
-        let value = self.execute(id, params)?;
+        let value = match capped {
+            // A step that isn't an undo step (a selection, a read) but has no effect outside the
+            // document: run for real inside a checkpoint and count what changed, rolling back when over.
+            Some(max) if !undoable && preview_refusal(id, params).is_some() && id == "command.batch" => {
+                // A step with an effect outside the document (a save, an export) can't be rolled
+                // back, so count the edits by a dry run of the batch without those steps, then run
+                // the real batch once.
+                let steps = params.get("commands").and_then(Value::as_array).cloned().unwrap_or_default();
+                let reduced: Vec<Value> = steps
+                    .into_iter()
+                    .filter(|s| {
+                        let step_id = s.get("command").and_then(Value::as_str).unwrap_or_default();
+                        preview_refusal(step_id, s.get("params").unwrap_or(&Value::Null)).is_none()
+                    })
+                    .collect();
+                if !reduced.is_empty() {
+                    let mut dry = params.clone();
+                    dry["commands"] = Value::Array(reduced);
+                    let Ok((_, b, a)) = self.dry_run_docs(id, &dry) else {
+                        return Err(bad(
+                            id,
+                            format!(
+                                "maxAffected {max} can't be checked: the batch's steps that can't be rolled back (a save, an export) are needed by later steps; run them on their own, or pass confirm"
+                            ),
+                        ));
+                    };
+                    let a = safety::affected(&b, &a);
+                    if a.count() > max {
+                        return Err(safety::over_limit(id, &a, max));
+                    }
+                }
+                self.execute(id, params)?
+            }
+            Some(_) if !undoable && preview_refusal(id, params).is_some() && id == "command.each" => {
+                let why = preview_refusal(id, params).unwrap_or_default();
+                return Err(bad(
+                    id,
+                    format!("maxAffected can't be checked for a step that can't be rolled back ({why}); run it on its own, or pass confirm"),
+                ));
+            }
+            Some(max) if !undoable && preview_refusal(id, params).is_none() => {
+                let start = before.as_ref().map(|(_, d)| d.clone());
+                self.checkpointed(None, |s| {
+                    let v = s.execute(id, params)?;
+                    if let (Some(b), Ok(ds)) = (&start, s.ds()) {
+                        let a = safety::affected(b, &ds.doc);
+                        if a.count() > max {
+                            return Err(safety::over_limit(id, &a, max));
+                        }
+                    }
+                    Ok(v)
+                })?
+            }
+            _ => self.execute(id, params)?,
+        };
         // Remember what this edit touched, for `visual.diff`'s untargeted flag.
         if let Some((uid, b)) = &before
             && let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid)
@@ -300,6 +457,12 @@ impl Session {
     /// Run a batch, report what it did as a `doc.diff` of the document before and after, and put
     /// everything back (see [`Session::dry_run`]). A failed step or assertion is the batch's error.
     pub(crate) fn preview_batch(&mut self, label: &str, steps: &[crate::BatchStep], keep_going: bool) -> Result<Value> {
+        // Refused before anything runs: a step with an effect outside the document would happen for real.
+        for step in steps {
+            if let Some(why) = preview_refusal(&step.command, &step.params) {
+                return Err(bad("command.batch", why));
+            }
+        }
         let last_command = self.last_command.clone();
         let clipboard = self.clipboard.clone();
         let ui_requests = self.ui_requests.len();
@@ -320,5 +483,141 @@ impl Session {
         };
         let diff = cmd::docdiff::diff_documents("command.batch", &before, &after, true, 50, "preview", Value::Null, after.name.clone())?;
         Ok(serde_json::json!({"preview": true, "rolledBack": true, "results": results, "diff": diff}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use figcraft_doc::NodeId;
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    fn rects(s: &mut Session, n: i32) -> Vec<NodeId> {
+        (0..n)
+            .map(|i| {
+                let r = s.execute("shape.rectangle", &json!({"x": i * 50, "y": 0, "width": 40, "height": 40})).unwrap();
+                NodeId(r["id"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
+    fn opacity(s: &Session, id: NodeId) -> f32 {
+        s.doc().unwrap().node(id).unwrap().opacity
+    }
+
+    #[test]
+    fn max_affected_counts_a_batch_that_holds_a_selection_step() {
+        let mut s = Session::new();
+        let r = rects(&mut s, 4);
+        let depth = s.undo_depth();
+        let mut steps = vec![json!({"command": "select.set", "params": {"ids": [r[0]]}})];
+        steps.extend(r.iter().map(|i| json!({"command": "node.set", "params": {"ids": [i], "props": {"opacity": 0.5}}})));
+        let e = s.execute("command.batch", &json!({"commands": steps, "maxAffected": 2})).unwrap_err().to_string();
+        assert!(e.contains("maxAffected 2"), "{e}");
+        assert!(r.iter().all(|i| opacity(&s, *i) == 1.0), "nothing changed");
+        assert_eq!(s.undo_depth(), depth, "no undo step was left");
+        s.execute("command.batch", &json!({"commands": steps, "maxAffected": 4})).unwrap();
+        assert!(r.iter().all(|i| opacity(&s, *i) == 0.5));
+    }
+
+    fn edits_then_save(r: &[NodeId], path: &std::path::Path) -> Vec<Value> {
+        let mut steps: Vec<Value> = r.iter().map(|i| json!({"command": "node.set", "params": {"ids": [i], "props": {"opacity": 0.5}}})).collect();
+        steps.push(json!({"command": "file.saveAs", "params": {"path": path.to_string_lossy()}}));
+        steps
+    }
+
+    #[test]
+    fn max_affected_over_the_cap_refuses_an_edit_and_save_batch_before_anything_runs() {
+        let mut s = Session::new();
+        let r = rects(&mut s, 4);
+        let path = std::env::temp_dir().join(format!("figcraft-guard-over-{}.figcraft", std::process::id()));
+        let e = s.execute("command.batch", &json!({"commands": edits_then_save(&r, &path), "maxAffected": 2})).unwrap_err().to_string();
+        assert!(e.contains("maxAffected 2"), "{e}");
+        assert!(r.iter().all(|i| opacity(&s, *i) == 1.0), "nothing changed");
+        assert!(!path.exists(), "the save did not run");
+    }
+
+    #[test]
+    fn max_affected_within_the_cap_runs_an_edit_and_save_batch_once() {
+        let mut s = Session::new();
+        let r = rects(&mut s, 2);
+        let path = std::env::temp_dir().join(format!("figcraft-guard-within-{}.figcraft", std::process::id()));
+        let depth = s.undo_depth();
+        let result = s.execute("command.batch", &json!({"commands": edits_then_save(&r, &path), "maxAffected": 2}));
+        let saved = path.is_file();
+        let _ = std::fs::remove_file(&path);
+        result.unwrap();
+        assert!(saved, "the save ran");
+        assert!(r.iter().all(|i| opacity(&s, *i) == 0.5));
+        assert_eq!(s.undo_depth().0, depth.0 + 1, "one undo step, so the batch ran once");
+    }
+
+    #[test]
+    fn max_affected_asks_for_confirm_when_the_reduced_batch_cannot_run() {
+        let mut s = Session::new();
+        let path = std::env::temp_dir().join(format!("figcraft-guard-needs-{}.figcraft", std::process::id()));
+        let steps = json!([
+            {"command": "file.saveAs", "params": {"path": path.to_string_lossy()}},
+            {"command": "node.set", "params": {"ids": [987_654_321u64], "props": {"opacity": 0.5}}}
+        ]);
+        let e = s.execute("command.batch", &json!({"commands": steps, "maxAffected": 5})).unwrap_err().to_string();
+        assert!(e.contains("confirm"), "{e}");
+        assert!(!path.exists(), "nothing ran");
+    }
+
+    #[test]
+    fn a_batch_preview_refuses_a_step_with_an_outside_effect_but_runs_selection_steps() {
+        let mut s = Session::new();
+        let r = rects(&mut s, 1);
+        let steps = json!([{"command": "select.set", "params": {"ids": [r[0]]}}, {"command": "node.set", "params": {"ids": [r[0]], "props": {"opacity": 0.5}}}]);
+        let ok = s.execute("command.batch", &json!({"preview": true, "commands": steps})).unwrap();
+        assert_eq!(ok["rolledBack"], json!(true));
+        let steps = json!([{"command": "file.exportMany", "params": {"dir": "never-written"}}]);
+        let e = s.execute("command.batch", &json!({"preview": true, "commands": steps})).unwrap_err().to_string();
+        assert!(e.contains("preview can't run file.exportMany"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_batch_leaves_the_each_cursor_and_the_redo_steps_as_they_were() {
+        let mut s = Session::new();
+        let r = rects(&mut s, 3);
+        s.execute("node.set", &json!({"ids": [r[0]], "props": {"opacity": 0.5}})).unwrap();
+        s.undo().unwrap();
+        let depth = s.undo_depth();
+        assert_eq!(depth.1, 1, "one redo step waits");
+        let steps = json!([
+            {"command": "command.each", "params": {"command": "node.set", "params": {"props": {"opacity": 0.5}}, "ids": r, "limit": 1}},
+            {"command": "no.such.command", "params": {}},
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap_err();
+        assert!(s.ds().unwrap().id_lists.is_empty(), "the cursor of the rolled-back run is gone");
+        assert_eq!(s.undo_depth(), depth, "the redo step is back");
+        let steps = json!([{"command": "edit.undo", "params": {}}, {"command": "no.such.command", "params": {}}]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap_err();
+        assert_eq!(s.undo_depth(), depth, "an undo inside a failed batch is put back");
+    }
+
+    #[test]
+    fn keep_selection_on_a_read_leaves_the_revision() {
+        let mut s = Session::new();
+        rects(&mut s, 1);
+        let rev = s.ds().unwrap().revision;
+        let r: Value = s.execute("node.find", &json!({"keepSelection": true})).unwrap();
+        assert!(r.get("ids").is_some(), "{r}");
+        assert_eq!(s.ds().unwrap().revision, rev);
+    }
+
+    #[test]
+    fn cleaning_a_selection_notices_a_changed_document() {
+        let mut s = Session::new();
+        let r = rects(&mut s, 2);
+        let ds = s.ds_mut().unwrap();
+        ds.selection = r.clone();
+        ds.clean_selection();
+        assert_eq!(ds.selection, r);
+        ds.doc_mut().remove(r[0]).unwrap();
+        ds.clean_selection();
+        assert_eq!(ds.selection, vec![r[1]]);
     }
 }

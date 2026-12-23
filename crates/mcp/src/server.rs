@@ -157,6 +157,14 @@ impl Backend for AsAgent<'_> {
         self.inner.set_target(doc);
     }
 
+    fn target_memo(&self) -> Option<Value> {
+        self.inner.target_memo()
+    }
+
+    fn set_target_memo(&mut self, memo: Option<Value>) {
+        self.inner.set_target_memo(memo);
+    }
+
     fn notice(&mut self) -> Option<String> {
         self.inner.notice()
     }

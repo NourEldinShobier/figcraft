@@ -200,7 +200,7 @@ fn a_copy_of_a_page_keeps_its_flows_prototype_settings_and_guides() {
     let state = |s: &Session, id: NodeId| {
         let n = s.doc().unwrap().node(id).unwrap();
         match &n.kind {
-            NodeKind::Page { flows, prototype, .. } => (flows.clone(), prototype.clone(), n.guides.clone()),
+            NodeKind::Page { flows, prototype, .. } => (flows.clone(), (**prototype).clone(), n.guides.clone()),
             _ => panic!("expected a page"),
         }
     };

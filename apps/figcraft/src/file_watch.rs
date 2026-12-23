@@ -28,6 +28,9 @@ pub struct Watch {
     revisions: Vec<(u64, u64)>,
     shown_errors: HashMap<u64, ShownError>,
     retry_at: Option<Instant>,
+    /// Tabs whose file changed on disk and was not taken in yet, with whether they had unsaved
+    /// changes: they are checked again when they move on, and only then.
+    deferred: Vec<(u64, bool)>,
 }
 
 impl Watch {
@@ -65,7 +68,15 @@ impl Watch {
             }
         });
         match thread {
-            Ok(_) => Some(Self { tx, changed, paths: Vec::new(), revisions: Vec::new(), shown_errors: HashMap::new(), retry_at: None }),
+            Ok(_) => Some(Self {
+                tx,
+                changed,
+                paths: Vec::new(),
+                revisions: Vec::new(),
+                shown_errors: HashMap::new(),
+                retry_at: None,
+                deferred: Vec::new(),
+            }),
             Err(e) => {
                 log::warn!("file watcher: {e}");
                 None
@@ -80,20 +91,31 @@ impl Watch {
         // state. A notification that arrived while editing must not be lost forever.
         let observed = revisions(&fig.session);
         let edited = observed != self.revisions;
+        let moved: Vec<u64> = observed.iter().filter(|o| !self.revisions.contains(o)).map(|o| o.0).collect();
         self.revisions = observed;
         let due = next_retry(&fig.session).is_some_and(|at| at <= Instant::now());
         let disk = self.changed.swap(false, Ordering::AcqRel);
-        if (disk || edited || due)
-            && let Some(result) = fig.run("file.refresh", json!({"automatic": true}))
-        {
-            if result["refreshed"].as_array().is_some_and(|v| !v.is_empty()) {
-                repaint(fig, ctx);
-            }
-            if let Some(errors) = result["errors"].as_array() {
-                for error in errors.iter().filter_map(serde_json::Value::as_str) {
-                    log::warn!("file refresh: {error}");
+        // A file saved elsewhere that was held back (a gesture, unsaved edits) is looked at again
+        // when its tab moves on, not on every frame of work in other tabs.
+        let deferred = fig
+            .session
+            .docs
+            .iter()
+            .any(|d| self.deferred.iter().any(|(uid, dirty)| *uid == d.uid && if *dirty { !d.is_dirty() } else { moved.contains(&d.uid) }));
+        // A decode on a worker finished: apply it (its own repaint request brought this frame).
+        if disk || due || deferred || fig.refresh_pending() {
+            if let Some(result) = fig.refresh_files(ctx) {
+                if result["refreshed"].as_array().is_some_and(|v| !v.is_empty()) {
+                    repaint(fig, ctx);
+                }
+                if let Some(errors) = result["errors"].as_array() {
+                    for error in errors.iter().filter_map(serde_json::Value::as_str) {
+                        log::warn!("file refresh: {error}");
+                    }
                 }
             }
+            self.deferred =
+                fig.session.docs.iter().filter(|d| d.refresh_failure.is_none() && d.changed_on_disk()).map(|d| (d.uid, d.is_dirty())).collect();
         }
         // Edit in PhotoCraft: a save of a linked image goes into its fill. A save during a gesture
         // waits for the edit that ends it.
@@ -181,7 +203,28 @@ mod tests {
     /// A watcher without a background thread; tests inject the same disk-change notification.
     fn watcher() -> Watch {
         let (tx, _) = channel();
-        Watch { tx, changed: Arc::new(AtomicBool::new(true)), paths: Vec::new(), revisions: Vec::new(), shown_errors: HashMap::new(), retry_at: None }
+        Watch {
+            tx,
+            changed: Arc::new(AtomicBool::new(true)),
+            paths: Vec::new(),
+            revisions: Vec::new(),
+            shown_errors: HashMap::new(),
+            retry_at: None,
+            deferred: Vec::new(),
+        }
+    }
+
+    /// Poll until the decode of a replaced file on its worker has been applied (or failed): what a
+    /// run of frames does, each one asked for by the worker that finished.
+    fn settle(watch: &mut Watch, app: &mut FigApp, ctx: &egui::Context) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            watch.poll(app, ctx);
+            if !app.refresh_pending() || Instant::now() > end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -255,19 +298,19 @@ mod tests {
         let mut file = FailedFile::new();
         let mut watch = watcher();
         let ctx = egui::Context::default();
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         let failure = file.app.session.ds().unwrap().refresh_failure.clone().unwrap();
         assert!(file.app.ui.toast.is_some());
         file.app.ui.toast = None;
         file.replace_in_place(&file.valid);
         assert_eq!(failure.stamp, file_access::stamp(&file.path).ok());
         let revision = file.app.session.ds().unwrap().revision;
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         assert!(file.app.session.ds().unwrap().refresh_failure.is_some(), "same-stamp recovery waits for the bounded retry");
         assert_eq!(file.app.session.ds().unwrap().revision, revision);
         assert!(file.app.ui.toast.is_none(), "the old failure does not renew its toast");
         file.expire();
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         let ds = file.app.session.ds().unwrap();
         assert!(ds.refresh_failure.is_none(), "the deadline alone triggers recovery, without a metadata notification or edit");
         assert_eq!(ds.doc.node(ds.page).unwrap().name, "Recovered without an edit");
@@ -280,23 +323,54 @@ mod tests {
         let mut file = FailedFile::new();
         let mut watch = watcher();
         let ctx = egui::Context::default();
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         let failure = file.app.session.ds().unwrap().refresh_failure.clone().unwrap();
         file.app.ui.toast = None;
         file.app.run("view.zoomIn", json!({}));
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         assert_eq!(file.app.session.ds().unwrap().refresh_failure.as_ref().unwrap().retry_at, failure.retry_at);
         assert!(file.app.ui.toast.is_none(), "using the tab must not repeat the same warning");
         file.expire();
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         assert!(file.app.session.ds().unwrap().refresh_failure.as_ref().unwrap().retry_at > Instant::now());
         assert!(file.app.ui.toast.is_none(), "a failed retry logs the error without repeating its toast");
         file_access::write(&file.path, &vec![b'!'; file.valid.len()]).unwrap();
         watch.changed.store(true, Ordering::Release);
-        watch.poll(&mut file.app, &ctx);
+        settle(&mut watch, &mut file.app, &ctx);
         assert_ne!(file.app.session.ds().unwrap().refresh_failure.as_ref().unwrap().stamp, failure.stamp);
         assert!(file.app.ui.toast.is_some(), "a new failed replacement gets its own warning");
         assert_eq!(watch.shown_errors.len(), 1);
+    }
+
+    #[test]
+    fn an_external_save_is_decoded_on_a_worker_and_taken_in_by_a_later_poll() {
+        let mut file = FailedFile::new();
+        file.replace_in_place(&file.valid);
+        let mut watch = watcher();
+        let ctx = egui::Context::default();
+        let name = |app: &FigApp| app.session.ds().unwrap().doc.node(app.session.ds().unwrap().page).unwrap().name.clone();
+        watch.poll(&mut file.app, &ctx);
+        assert!(file.app.refresh_pending(), "the file is read on a worker");
+        assert_ne!(name(&file.app), "Recovered without an edit", "the poll that started the read applied nothing");
+        settle(&mut watch, &mut file.app, &ctx);
+        assert_eq!(name(&file.app), "Recovered without an edit");
+        assert!(!file.app.refresh_pending() && !file.app.session.ds().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn local_edits_alone_do_not_read_files_again() {
+        let mut file = FailedFile::new();
+        file.replace_in_place(&file.valid);
+        let mut watch = watcher();
+        let ctx = egui::Context::default();
+        settle(&mut watch, &mut file.app, &ctx);
+        // Another save no notification has announced yet: panning (a revision change each frame)
+        // must not go and look for it.
+        file_access::write(&file.path, &vec![b'!'; file.valid.len()]).unwrap();
+        file.app.run("view.zoomIn", json!({}));
+        watch.poll(&mut file.app, &ctx);
+        assert!(!file.app.refresh_pending(), "no read was started");
+        assert!(file.app.session.ds().unwrap().refresh_failure.is_none(), "and none was made");
     }
 
     /// Edit in PhotoCraft: a save of the linked file reaches the fill on the next poll, once.

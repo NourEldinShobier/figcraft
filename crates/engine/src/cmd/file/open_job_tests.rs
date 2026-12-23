@@ -24,12 +24,16 @@ fn a_file_decoded_on_a_worker_opens_without_reading_it_again() {
     let done = std::thread::spawn(move || job.run()).join().unwrap();
     s.preload(done);
     assert!(s.docs.is_empty(), "decoding opens no tab");
-    // Gone from disk: only the decoded copy can make the tab.
-    std::fs::remove_file(&path).unwrap();
     let opened = s.execute("file.open", &params).unwrap();
     assert_eq!((s.docs.len(), opened["index"].as_u64()), (1, Some(0)));
     assert!(opened["summary"]["pages"].as_u64().unwrap() >= 1, "the import summary is there as for a plain open");
     assert!(s.preloaded.is_empty(), "the decoded copy is used once");
+    // A file gone from disk since the decode is not shown from the old decode: it is read again, and that fails.
+    let mut s = Session::empty();
+    s.preload(s.open_job(&params).unwrap().unwrap().run());
+    std::fs::remove_file(&path).unwrap();
+    assert!(s.execute("file.open", &params).is_err());
+    assert!(s.docs.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

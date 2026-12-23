@@ -35,6 +35,7 @@ pub mod rest;
 pub mod sketch;
 mod sketch_api;
 pub mod source;
+mod spill;
 #[cfg(not(target_arch = "wasm32"))]
 mod streaming_save;
 pub mod thumbnail;
@@ -319,14 +320,24 @@ type ImageIndex = Option<BTreeSet<String>>;
 /// Retain native metadata for codecs this build cannot probe. Decoders still enforce their
 /// own allocation limits; these dimensions never authorize decoding or allocation.
 fn restore_image_dimensions(text: &str, images: &mut BTreeMap<String, ImageData>) -> Result<(), FormatError> {
+    apply_image_dimensions(header_image_dimensions(text)?, images);
+    Ok(())
+}
+
+/// The image dimensions in a `document.json` header (what [`restore_image_dimensions`] applies).
+fn header_image_dimensions(text: &str) -> Result<BTreeMap<String, (u32, u32)>, FormatError> {
     let header = craft_figcraft_format::read_header(text).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    for (hash, (width, height)) in header.image_dimensions {
+    Ok(header.image_dimensions)
+}
+
+/// [`restore_image_dimensions`] from the header's dimensions, read earlier so the text can go.
+fn apply_image_dimensions(dimensions: impl IntoIterator<Item = (String, (u32, u32))>, images: &mut BTreeMap<String, ImageData>) {
+    for (hash, (width, height)) in dimensions {
         if let Some(image) = images.get_mut(&hash).filter(|image| image.width == 0 && image.height == 0) {
             image.width = width;
             image.height = height;
         }
     }
-    Ok(())
 }
 
 pub(crate) fn native_image_index(doc: &Document) -> Vec<craft_figcraft_format::ImageIndexEntry> {
@@ -655,6 +666,9 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     let mut unpacked = Unpacked::new(total);
     let text = String::from_utf8(unpacked.read(z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    // Only the header is needed from here on: the text (the whole document) goes before the history loads.
+    let dimensions = header_image_dimensions(&text)?;
+    drop(text);
     let ImagesRead { images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
     report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
     let images_past_budget = past_budget.len();
@@ -676,7 +690,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
         .filter(|h| own_images.as_ref().is_some_and(|o| !o.contains(*h)))
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
-    restore_image_dimensions(&text, &mut doc.images)?;
+    apply_image_dimensions(dimensions, &mut doc.images);
     Ok(Loaded { doc, issues, versions, branches, images_past_budget, versions_past_budget })
 }
 
@@ -973,7 +987,7 @@ pub fn save_file(doc: &Document, path: &std::path::Path, thumbnail_png: Option<&
 /// never share a staging file. On failure only the staging file this call created is removed, and
 /// `path` is replaced only on success. The rename replaces an existing destination on every
 /// platform (`std::fs::rename` uses `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING` on Windows).
-/// (No `sync_all` yet: nothing around here promises durability across a power cut.)
+/// The staging file is synced to disk before the rename.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -992,7 +1006,8 @@ pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
                 if let Ok(old) = std::fs::metadata(path) {
                     let _ = file.set_permissions(old.permissions());
                 }
-                if let Err(e) = file.write_all(bytes) {
+                // Synced before the rename, so a power cut leaves the old file or the whole new one.
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
@@ -1101,6 +1116,18 @@ pub fn is_native_archive_file(file: &mut std::fs::File) -> Result<bool, FormatEr
     Ok(is_native)
 }
 
+/// Whether the native archive at `path` holds saved versions or branches (false for anything else
+/// or when it can't be read).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn archive_has_history(path: &std::path::Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    if !is_native_archive_file(&mut file).unwrap_or(false) {
+        return false;
+    }
+    craft_zip::SeekableArchive::open(&mut file, image_store::SEEKABLE_ARCHIVE_LIMITS)
+        .is_ok_and(|archive| archive.contains("versions/index.json") || archive.contains(BRANCH_INDEX))
+}
+
 /// Read a `.figcraft` file from disk, indexing all `images/` members lazily through a bounded
 /// encoded-byte LRU cache so archives with >4 GiB of images open without dropping images or
 /// loading them all into memory (#1313).
@@ -1198,6 +1225,11 @@ fn load_archive_lazy(
     let (mut doc, mut issues, own_images) = parse_json(&text)?;
     open_phase("parse-document", &mut since);
     let index_dims = read_image_index_dims(&text);
+    // Only the header and the text's length are needed from here on: the text (the whole document)
+    // goes before the history loads.
+    let dimensions = header_image_dimensions(&text)?;
+    let text_len = text.len() as u64;
+    drop(text);
 
     // Stream-verify each image member's ZIP integrity and actual unpacked size using one reusable
     // 64 KiB scratch buffer (zero image bytes retained in RAM), so damaged members are caught and
@@ -1205,7 +1237,7 @@ fn load_archive_lazy(
     // (hash, unpacked size, verified on open). Verification shares the eager loader's archive-wide
     // expansion limit; members past it open unverified and are bounded per read when used.
     let mut member_entries: Vec<(String, u64, bool)> = Vec::new();
-    let mut verify_left = total.saturating_sub(text.len() as u64);
+    let mut verify_left = total.saturating_sub(text_len);
     let mut unread: Vec<(String, FormatError)> = Vec::new();
     let mut hashes: Vec<String> =
         z.names().into_iter().filter_map(|n| n.strip_prefix("images/").map(str::to_owned)).filter(|h| !h.is_empty()).collect();
@@ -1315,7 +1347,7 @@ fn load_archive_lazy(
         .filter(|h| own_images.as_ref().is_some_and(|o| !o.contains(*h)))
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
-    restore_image_dimensions(&text, &mut doc.images)?;
+    apply_image_dimensions(dimensions, &mut doc.images);
     Ok(Loaded { doc, issues, versions, branches, images_past_budget, versions_past_budget })
 }
 

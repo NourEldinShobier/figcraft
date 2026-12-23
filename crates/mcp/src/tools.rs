@@ -1459,6 +1459,14 @@ impl Backend for InDocument<'_> {
         self.inner.set_target(doc);
     }
 
+    fn target_memo(&self) -> Option<Value> {
+        self.inner.target_memo()
+    }
+
+    fn set_target_memo(&mut self, memo: Option<Value>) {
+        self.inner.set_target_memo(memo);
+    }
+
     fn notice(&mut self) -> Option<String> {
         self.inner.notice()
     }
@@ -1752,9 +1760,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         Ok(a) => a,
         Err(e) => return ToolResult::error(e),
     };
-    // Built once: the catalogue is the same on every call.
-    static TOOLS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(tool_definitions);
-    if let Some(schema) = TOOLS.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(name)).and_then(|t| t.get("inputSchema"))
+    if let Some(schema) = CATALOGUE.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(name)).and_then(|t| t.get("inputSchema"))
         && let Err(e) = refuse_unknown_args(schema, &Value::Object(a.clone()), "")
     {
         return ToolResult::error(e);
@@ -1836,6 +1842,44 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &mut Map<String, Value>) -> Resu
     // A capture of the app window shows the file in front, whatever the target is.
     let window_shot = name == "screenshot" && a.get("window").is_some_and(|w| !w.is_null() && *w != Value::Bool(false));
     let by_target = explicit.is_none() && !window_shot && !UNTARGETED.contains(&name);
+    // A target the agent chose that is gone: a read goes on with a notice, and the next write is refused once instead of landing in the file in front.
+    let mut note = None;
+    if by_target
+        && b.target().is_none()
+        && let Some(memo) = b.target_memo().filter(|m| m.get("lost") == Some(&Value::Bool(true)))
+    {
+        let label = memo_label(&memo);
+        if is_read_only(name) {
+            note = Some(format!(
+                "the target document \"{label}\" is gone (closed, reloaded or reverted), so this read ran on the file in front; use_document or open_file chooses a file again"
+            ));
+        } else {
+            b.set_target_memo(None);
+            return Err(format!(
+                "the target document \"{label}\" is gone (closed, reloaded or reverted), so this write was not run: it would have landed in the file in front. Choose the file with use_document or open_file, or pass a `document` param, and repeat the call; repeating it as it is writes to the file in front"
+            ));
+        }
+    }
+    let r = dispatch_in(b, name, a, explicit, by_target, if_rev);
+    match (r, note) {
+        (Ok(mut r), Some(n)) => {
+            r.content.push(json!({"type": "text", "text": n}));
+            Ok(r)
+        }
+        (Err(e), Some(n)) => Err(format!("{e}; {n}")),
+        (r, None) => r,
+    }
+}
+
+/// The file a call acts on (`explicit`, else the target when `by_target`, else the one in front), run there.
+fn dispatch_in(
+    b: &mut dyn Backend,
+    name: &str,
+    a: &Map<String, Value>,
+    explicit: Option<Value>,
+    by_target: bool,
+    if_rev: Option<u64>,
+) -> Result<ToolResult, String> {
     let Some(document) = explicit.or_else(|| if by_target { b.target() } else { None }) else {
         return run_guarded(b, name, a, None, if_rev);
     };
@@ -1845,13 +1889,45 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &mut Map<String, Value>) -> Resu
         && by_target
         && status_row(b, Some(&document)).is_none()
     {
+        let memo = b.target_memo();
         b.set_target(None);
+        let mut refusal = "";
+        if let Some(mut m) = memo {
+            m["lost"] = json!(true);
+            b.set_target_memo(Some(m));
+            refusal = "; your next write is refused once (it would land in the file in front): pass `document`, or use_document or open_file first";
+        }
         // The engine's error says who closed it.
         return Err(format!(
-            "the target document {document} is no longer open ({e}); the target is cleared, so calls act on the file in front again (use_document sets another)"
+            "the target document {document} is no longer open ({e}); the target is cleared, so calls act on the file in front again (use_document sets another){refusal}"
         ));
     }
     r
+}
+
+/// How the tools name the file the agent chose, from its [`Backend::target_memo`].
+fn memo_label(memo: &Value) -> String {
+    memo.get("label").and_then(Value::as_str).unwrap_or("it chose").to_string()
+}
+
+/// Remember the file `id` the agent chose as the target, for the refusal.
+fn remember_target(b: &mut dyn Backend, id: &Value) {
+    let memo = status_row(b, Some(id)).map(|row| {
+        let text = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_string);
+        let label = text("name").unwrap_or_else(|| format!("document {id}"));
+        json!({"label": label, "lost": false})
+    });
+    b.set_target_memo(memo);
+}
+
+/// The tool catalogue, built once: it is the same on every call.
+static CATALOGUE: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(tool_definitions);
+
+/// Whether the tool `name` only reads (its `readOnlyHint`).
+fn is_read_only(name: &str) -> bool {
+    CATALOGUE
+        .iter()
+        .any(|t| t.get("name").and_then(Value::as_str) == Some(name) && t.pointer("/annotations/readOnlyHint") == Some(&Value::Bool(true)))
 }
 
 /// The revision of the file a call acts on (`None`: an app from before `doc.revision`).
@@ -1913,15 +1989,104 @@ fn run_guarded(b: &mut dyn Backend, name: &str, a: &Map<String, Value>, doc: Opt
             return Err(stale_rev_message(b, want, now));
         }
     }
-    let mut r = run_tool(b, name, a, doc)?;
+    // The app compares `ifRev` again with the command, in the same turn, so an edit that landed
+    // since the check above is refused too (an app from before ignores the field).
+    let mut guard = ExpectRev { inner: &mut *b, expect: if_rev, after: None };
+    let outcome = run_tool(&mut guard, name, a, doc);
+    let after = guard.after;
+    let mut r = match outcome {
+        Ok(r) => r,
+        Err(e) => {
+            let missed = e.split_once("stale: expected revision ").and_then(|(_, rest)| {
+                let mut nums = rest.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse::<u64>().ok());
+                Some((nums.next()?, nums.next()?))
+            });
+            return Err(match missed {
+                Some((want, now)) => stale_rev_message(b, want, now),
+                None => e,
+            });
+        }
+    };
     if stamped {
         if let Some(rev) = before {
             stamp_rev(&mut r, rev);
         }
-    } else if let Some(rev) = current_rev(b) {
+    } else if let Some(rev) = after.or_else(|| current_rev(b)) {
         stamp_rev(&mut r, rev);
     }
     Ok(r)
+}
+
+/// A backend that asks the app to compare `expect` (the `ifRev` of a call) with the document's
+/// revision before each command (`expectRev` on `engine.execute`), until a command changes it. The
+/// app answers `{"$rev": revision after, "result": ...}`; `after` keeps that revision, the one of
+/// the same call.
+struct ExpectRev<'a> {
+    inner: &'a mut dyn Backend,
+    expect: Option<u64>,
+    after: Option<u64>,
+}
+
+impl Backend for ExpectRev<'_> {
+    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        let want = self.expect.filter(|_| method == "engine.execute");
+        if let (Some(want), Some(o)) = (want, params.as_object_mut()) {
+            o.insert("expectRev".into(), json!(want));
+        }
+        let r = self.inner.call(method, params);
+        let Some(want) = want else { return r };
+        match r {
+            // The command was refused or failed: nothing more to compare.
+            Err(e) => {
+                self.expect = None;
+                Err(e)
+            }
+            Ok(mut v) => {
+                let rev = v.get("$rev").and_then(Value::as_u64);
+                if let (Some(rev), Some(result)) = (rev, v.get_mut("result").map(Value::take)) {
+                    self.after = Some(rev);
+                    // A command that changed the document moves it past `want`; later ones are not compared.
+                    if rev != want {
+                        self.expect = None;
+                    }
+                    v = result;
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn detached(&mut self) -> Option<String> {
+        self.inner.detached()
+    }
+
+    fn target(&self) -> Option<Value> {
+        self.inner.target()
+    }
+
+    fn set_target(&mut self, doc: Option<Value>) {
+        self.inner.set_target(doc);
+    }
+
+    fn target_memo(&self) -> Option<Value> {
+        self.inner.target_memo()
+    }
+
+    fn set_target_memo(&mut self, memo: Option<Value>) {
+        self.inner.set_target_memo(memo);
+    }
+
+    fn notice(&mut self) -> Option<String> {
+        self.inner.notice()
+    }
 }
 
 /// `documents`: the tool once in each file, collected as `{documents: [{document, name, ok, result
@@ -3102,6 +3267,10 @@ fn use_document(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResul
         Some(_) => return Err("`document` must be an id, a path or a name, or null".into()),
     };
     b.set_target(target.clone());
+    match &target {
+        Some(id) => remember_target(b, id),
+        None => b.set_target_memo(None),
+    }
     let documents = exec(b, "doc.list", json!({}))?;
     Ok(ToolResult::json(&json!({"target": target, "documents": documents})))
 }
@@ -3414,9 +3583,21 @@ fn fix_contrast(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResul
     exec(b, "a11y.fixContrast", Value::Object(params)).map(|v| ToolResult::json(&v))
 }
 
+/// `p` made absolute: an attached app resolves a relative path against its own folder, not this
+/// server's. URLs and figcraft links stay as they are.
+fn absolute_path(p: &str) -> Result<String, String> {
+    if p.is_empty() || p.contains("://") || p.starts_with("figcraft:") {
+        return Ok(p.to_string());
+    }
+    std::path::absolute(p).map(|a| a.to_string_lossy().into_owned()).map_err(|e| format!("{p}: {e}"))
+}
+
 fn export_many(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = a.clone();
     params.retain(|_, v| !v.is_null());
+    if let Some(dir) = s_arg(a, "dir")? {
+        params.insert("dir".into(), json!(absolute_path(dir)?));
+    }
     if let Some(ids) = ids_arg(a, "ids")? {
         params.insert("ids".into(), json!(ids));
     }
@@ -3467,7 +3648,7 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
         }
     }
     if let Some(p) = s_arg(a, "path")? {
-        params.insert("path".into(), json!(p));
+        params.insert("path".into(), json!(absolute_path(p)?));
         return exec(b, "file.export", Value::Object(params)).map(|v| ToolResult::json(&v));
     }
     let r = exec(b, "file.export", Value::Object(params))?;
@@ -3622,11 +3803,12 @@ fn mark_layers(
 }
 
 fn open_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
-    let path = req_s(a, "path")?;
+    let path = absolute_path(req_s(a, "path")?)?;
     let mut params = json!({"path": path});
     match a.get("variables") {
         None | Some(Value::Null) => {}
-        Some(v @ (Value::String(_) | Value::Object(_))) => params["variables"] = v.clone(),
+        Some(Value::String(p)) => params["variables"] = json!(absolute_path(p)?),
+        Some(v @ Value::Object(_)) => params["variables"] = v.clone(),
         Some(_) => return Err("`variables` must be a path or the local variables JSON object".into()),
     }
     if let Some(reload) = a.get("reload").filter(|v| !v.is_null()) {
@@ -3641,6 +3823,10 @@ fn open_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
     let id = r.get("id").filter(|i| valid_document(i)).cloned().filter(|_| b.has_ui());
     // The agent keeps working on what it opened, wherever the user clicks next.
     b.set_target(id.clone());
+    match &id {
+        Some(i) => remember_target(b, i),
+        None => b.set_target_memo(None),
+    }
     let Some(id) = id else {
         let doc = b.call("document.inspect", json!({"depth": 1}))?;
         return Ok(ToolResult::json(&json!({"opened": r, "document": doc})));
@@ -3655,7 +3841,7 @@ fn open_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
 
 fn save_file(b: &mut dyn Backend, a: &Map<String, Value>, document: Option<&Value>) -> Result<ToolResult, String> {
     let params = match s_arg(a, "path")? {
-        Some(p) => json!({"path": p}),
+        Some(p) => json!({"path": absolute_path(p)?}),
         None => json!({}),
     };
     // The state before the save: in the app's window `dirty` means the person has unsaved changes

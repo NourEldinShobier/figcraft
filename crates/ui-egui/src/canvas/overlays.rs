@@ -2,12 +2,18 @@ use std::sync::Arc;
 
 use super::builder::{builder_overlay, hatched, region_hatch};
 use super::outline::{TextOnScreen, draw_outline, node_quad, outline_colour, outline_shapes, quad, slot_badges, stroke, swap_highlight};
-use super::rulers::{boards, fmt, rulers};
+use super::rulers::{cached_boards, fmt, rulers};
 use super::{
     Align2, COMPONENT, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, Point, Pos2, Rect, Shape, Stroke, StrokeKind, Tokens, ToolId,
     doc_c32, pos2, selection_box, selection_frame, semibold, tr, vec2,
 };
 use figcraft_doc::{HConstraint, Sizing, VConstraint};
+
+/// The boards on show: all of them, or only the one the focus view is on.
+fn shown_boards(all: &[NodeId], focus: Option<NodeId>) -> &[NodeId] {
+    let Some(f) = focus else { return all };
+    all.iter().position(|c| *c == f).and_then(|i| all.get(i..=i)).unwrap_or_default()
+}
 
 /// Everything drawn over the rendered page; returns the frame labels drawn (frame, corners on the
 /// page) for the engine to hit-test.
@@ -26,11 +32,12 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // Frame labels for top-level frames (also those in sections), layout grids for them and the
     // frames nested inside; the focus view shows only its frame.
     let focus = ds.focused();
-    let shown = boards(&doc, page).into_iter().filter(|c| focus.is_none_or(|f| f == *c)).collect::<Vec<_>>();
+    let all_boards = cached_boards(painter.ctx(), &doc, page);
+    let shown = shown_boards(&all_boards, focus);
     if view.layout_grids {
-        all_layout_grids(app, painter, &doc, page, focus, &shown);
+        all_layout_grids(app, painter, &doc, page, focus, shown);
     }
-    for c in &shown {
+    for c in shown {
         let Some(n) = doc.node(*c) else { continue };
         let Some(b) = doc.world_bounds(*c) else { continue };
         // Off-screen frames draw no label (labels sit just outside the frame).
@@ -627,18 +634,55 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
 
 /// Mask outlines, frame outlines and slices, as the View menu shows.
 fn view_outlines(app: &FigApp, painter: &egui::Painter, t: &Tokens, ds: &figcraft_engine::DocState, doc: &Document) {
+    /// Which outline a layer gets.
+    #[derive(Clone, Copy)]
+    enum Outline {
+        Mask,
+        Frame,
+        Slice,
+    }
+    // The layers to outline, kept per document version, page and View settings: the walk visits
+    // every layer, so it is not repeated while the view only pans or zooms. The document is held
+    // weakly (its allocation, so its address can't be reused): a closed file is not kept alive.
+    type Slot = Option<(std::sync::Weak<Document>, NodeId, [bool; 3], Arc<Vec<(NodeId, Outline)>>)>;
     let (view, page) = (&ds.view, ds.page);
-    for id in doc.subtree(page) {
-        let Some(n) = doc.node(id).filter(|n| n.visible) else { continue };
-        if view.mask_outlines && n.is_mask {
-            draw_outline(app, painter, doc, id, stroke(accent(painter), 1.0));
-        } else if view.frame_outlines && n.kind.is_frame_like() {
-            draw_outline(app, painter, doc, id, stroke(t.text_secondary, 1.0));
-        } else if view.show_slices
-            && matches!(n.kind, NodeKind::Slice)
-            && let Some(q) = node_quad(app, doc, id)
-        {
-            painter.extend(Shape::dashed_line(&[q[0], q[1], q[2], q[3], q[0]], stroke(t.text_secondary, 1.0), 4.0, 3.0));
+    let flags = [view.mask_outlines, view.frame_outlines, view.show_slices];
+    let slot_id = egui::Id::unique("view_outline_ids");
+    let slot: Slot = painter.ctx().data(|d| d.get_temp(slot_id));
+    let ids = match slot {
+        Some((d, p, f, v)) if std::ptr::eq(d.as_ptr(), Arc::as_ptr(&ds.doc)) && p == page && f == flags => v,
+        _ => {
+            let mut found = Vec::new();
+            for id in doc.subtree(page) {
+                let Some(n) = doc.node(id).filter(|n| n.visible) else { continue };
+                if view.mask_outlines && n.is_mask {
+                    found.push((id, Outline::Mask));
+                } else if view.frame_outlines && n.kind.is_frame_like() {
+                    found.push((id, Outline::Frame));
+                } else if view.show_slices && matches!(n.kind, NodeKind::Slice) {
+                    found.push((id, Outline::Slice));
+                }
+            }
+            let found = Arc::new(found);
+            painter.ctx().data_mut(|d| d.insert_temp::<Slot>(slot_id, Some((Arc::downgrade(&ds.doc), page, flags, found.clone()))));
+            found
+        }
+    };
+    let on_screen = app.canvas.rect.expand(8.0);
+    for &(id, kind) in ids.iter() {
+        // Layers off screen draw nothing.
+        let Some(b) = doc.world_bounds(id) else { continue };
+        if !Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).intersects(on_screen) {
+            continue;
+        }
+        match kind {
+            Outline::Mask => draw_outline(app, painter, doc, id, stroke(accent(painter), 1.0)),
+            Outline::Frame => draw_outline(app, painter, doc, id, stroke(t.text_secondary, 1.0)),
+            Outline::Slice => {
+                if let Some(q) = node_quad(app, doc, id) {
+                    painter.extend(Shape::dashed_line(&[q[0], q[1], q[2], q[3], q[0]], stroke(t.text_secondary, 1.0), 4.0, 3.0));
+                }
+            }
         }
     }
 }

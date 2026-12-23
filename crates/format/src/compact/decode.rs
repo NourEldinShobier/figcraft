@@ -394,6 +394,7 @@ impl NodeAccumulator {
         node.opacity = 1.0;
         node.scale_factor = 1.0;
         apply_full_patch(&mut node, self.patch);
+        node.shrink_to_fit();
         Ok(CompactNodeEntry::Full { node: Box::new(node), vector_ref })
     }
 }

@@ -711,7 +711,7 @@ pub(super) fn stroke_brush(s: &mut Session, p: &Value) -> Result<Value> {
         if brush.is_some() && n.strokes.is_empty() {
             n.strokes.push(figcraft_color::Paint::solid(figcraft_color::Color::BLACK));
         }
-        n.stroke.brush = brush.clone();
+        n.stroke.brush = brush.clone().map(Box::new);
     }
     ok()
 }

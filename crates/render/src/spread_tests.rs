@@ -204,7 +204,7 @@ fn stroke_corners_spread_mitres_are_not_cut_off() {
         ("dashed", |n| n.stroke.dashes = vec![30.0, 30.0]),
         ("dashed with square caps", |n| (n.stroke.dashes, n.stroke.dash_cap) = (vec![30.0, 30.0], Some(StrokeCap::Square))),
         ("stepped", |n| n.stroke.width_profile = Some(WidthProfile::new([(0.0, 1.0), (0.25, 4.0), (0.26, 0.2), (0.75, 4.0)]))),
-        ("starry", |n| n.stroke.brush = Some(Brush::new("stars"))),
+        ("starry", |n| n.stroke.brush = Some(Box::new(Brush::new("stars")))),
     ];
     let shapes = [(NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, 0.0), (NodeKind::Rectangle, 100.0)];
     for (kind, radius) in shapes {

@@ -22,8 +22,9 @@ pub struct Request {
 pub struct State {
     /// The question on screen.
     pub confirm: Option<Request>,
-    /// Confirmed: the file is opening, and the link goes to its layer once it is open.
-    pub jump: Option<Request>,
+    /// Confirmed: the files are opening, and each link goes to its layer once its file is open. A
+    /// second confirmed link, of this file or another, waits behind the first.
+    pub jump: Vec<Request>,
 }
 
 /// What to do with a layer link from outside.
@@ -66,15 +67,16 @@ pub fn settle(app: &mut FigApp) {
     let busy = !app.opening.is_empty();
     #[cfg(target_arch = "wasm32")]
     let busy = false;
-    if app.ui.node_link.jump.is_none() || busy || !app.ui.pending_opens.is_empty() {
+    if app.ui.node_link.jump.is_empty() || busy || !app.ui.pending_opens.is_empty() {
         return;
     }
-    let Some(req) = app.ui.node_link.jump.take() else { return };
-    if app.session.docs.iter().any(|d| d.path.as_deref().is_some_and(|p| same_open_file(p, &req.path)))
-        && let Some(v) = app.run("node.open", json!({"link": req.link, "file": req.path}))
-        && let Some(name) = v["name"].as_str()
-    {
-        app.toast(name.to_owned());
+    for req in std::mem::take(&mut app.ui.node_link.jump) {
+        if app.session.docs.iter().any(|d| d.path.as_deref().is_some_and(|p| same_open_file(p, &req.path)))
+            && let Some(v) = app.run("node.open", json!({"link": req.link, "file": req.path}))
+            && let Some(name) = v["name"].as_str()
+        {
+            app.toast(name.to_owned());
+        }
     }
 }
 
@@ -99,7 +101,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     });
     if ok {
         crate::pending_open::open_in_background(app, &req.path);
-        app.ui.node_link.jump = Some(req);
+        app.ui.node_link.jump.push(req);
     } else if open && !cancel && !escape {
         app.ui.node_link.confirm = Some(req);
     }

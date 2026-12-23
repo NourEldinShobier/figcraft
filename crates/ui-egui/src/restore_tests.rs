@@ -323,6 +323,13 @@ fn gone_files_get_one_message_and_a_file_opened_since_stays_in_front() {
     r = r.up();
     let toast = r.app.ui.toast.clone().unwrap().0;
     assert!(toast.starts_with("Recovered an unsaved file") && toast.ends_with("\n2 files couldn't be reopened"), "{toast}");
+    let listed = r.app.ui.notices.inspect()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["text"].as_str().is_some_and(|t| t.contains("Recovered an unsaved file")))
+        .count();
+    assert_eq!(listed, 1, "the notification list keeps the merged message only");
     assert_eq!(r.windows()[0]["files"], json!(["B", "D"]));
     assert_eq!(r.app.session.ds().unwrap().doc.name, "D");
     // The files that are gone stay in Open recent (greyed there), and leave the kept session.

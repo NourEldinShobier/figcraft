@@ -726,3 +726,30 @@ fn ctrl_q_in_another_window_asks_about_its_own_files_and_closes_only_it() {
         assert!(!app.ui.quit);
     });
 }
+
+/// `file.revert` gives the tab a new uid on purpose; run by an agent on a tab of a second window,
+/// it must not close that window.
+#[test]
+fn a_revert_run_by_an_agent_keeps_the_window_of_the_tab() {
+    let dir = std::env::temp_dir().join(format!("figcraft-revert-window-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("A.figcraft").to_string_lossy().into_owned();
+    let mut session = Session::new();
+    session.execute("file.save", &json!({"path": path})).unwrap();
+    session.execute("file.new", &json!({})).unwrap();
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(session, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let old = app.session.docs[0].uid;
+    let w = crate::windows::push(&mut app, crate::UiState::default(), crate::restore::Geometry::default());
+    crate::windows::take_tabs(&mut app, w, &[old], Some(old));
+    frame(&ctx, &mut app, false);
+    app.session.active = app.session.docs.iter().position(|d| d.uid == old).unwrap();
+    app.session.execute("file.revert", &json!({})).unwrap();
+    let new = app.session.docs[0].uid;
+    assert_ne!(new, old, "the revert made a new uid for the tab");
+    frame(&ctx, &mut app, false);
+    assert!(app.windows.exists(w), "the window of the reverted tab stays open");
+    assert_eq!(app.windows.of(new), w, "and holds the tab under its new uid");
+    let _ = std::fs::remove_dir_all(dir);
+}

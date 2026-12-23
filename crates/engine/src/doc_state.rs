@@ -1,3 +1,5 @@
+use std::sync::Weak;
+
 use super::view_state::ViewState;
 use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
@@ -33,6 +35,108 @@ pub struct History {
     /// Inside a group, the undo depth just after the step the group pushed: the group's later
     /// edits add to that step instead of keeping a snapshot each (#1099).
     pub(crate) group_step: Option<usize>,
+    /// Changed layers of each undo step, keyed by the address of the document the step restores
+    /// (see [`DocState::trim_undo_budget`]); a step without an entry weighs nothing.
+    weights: BTreeMap<usize, usize>,
+    /// Inside a group, what was done to the two stacks, so a failed group puts them back without
+    /// having copied them ([`History::rewind`]).
+    log: Vec<StackOp>,
+    /// How many groups are logging.
+    logging: usize,
+}
+
+/// One change of the undo or redo stack made inside a group.
+#[derive(Clone, Debug)]
+pub(crate) enum StackOp {
+    UndoPush,
+    UndoPop(HistoryEntry),
+    UndoCut(Vec<HistoryEntry>),
+    RedoPush,
+    RedoPop(HistoryEntry),
+    RedoClear(Vec<HistoryEntry>),
+}
+
+/// Changed layers the undo steps may hold in all; older steps go first.
+const UNDO_BUDGET: usize = 1_000_000;
+/// Newest undo steps kept whatever they weigh.
+const UNDO_KEEP: usize = 50;
+
+impl History {
+    fn note(&mut self, op: impl FnOnce() -> StackOp) {
+        if self.logging > 0 {
+            self.log.push(op());
+        }
+    }
+
+    pub(crate) fn push_undo_entry(&mut self, e: HistoryEntry) {
+        self.undo.push(e);
+        self.note(|| StackOp::UndoPush);
+    }
+
+    pub(crate) fn pop_undo(&mut self) -> Option<HistoryEntry> {
+        let e = self.undo.pop()?;
+        self.note(|| StackOp::UndoPop(e.clone()));
+        Some(e)
+    }
+
+    pub(crate) fn push_redo(&mut self, e: HistoryEntry) {
+        self.redo.push(e);
+        self.note(|| StackOp::RedoPush);
+    }
+
+    pub(crate) fn pop_redo(&mut self) -> Option<HistoryEntry> {
+        let e = self.redo.pop()?;
+        self.note(|| StackOp::RedoPop(e.clone()));
+        Some(e)
+    }
+
+    pub(crate) fn clear_redo(&mut self) {
+        if !self.redo.is_empty() {
+            let old = std::mem::take(&mut self.redo);
+            self.note(|| StackOp::RedoClear(old));
+        }
+    }
+
+    /// Drop the undo steps past the first `len`.
+    pub(crate) fn cut_undo(&mut self, len: usize) {
+        if self.undo.len() > len {
+            let tail = self.undo.split_off(len);
+            self.note(|| StackOp::UndoCut(tail));
+        }
+    }
+
+    /// A group starts: its changes to the stacks are logged from here.
+    pub(crate) fn begin_log(&mut self) -> usize {
+        self.logging += 1;
+        self.log.len()
+    }
+
+    /// A group ended (the outermost one drops the log).
+    pub(crate) fn end_log(&mut self) {
+        self.logging = self.logging.saturating_sub(1);
+        if self.logging == 0 {
+            self.log.clear();
+        }
+    }
+
+    /// Undo what the log holds past `mark`, newest first: the stacks are as they were then.
+    pub(crate) fn rewind(&mut self, mark: usize) {
+        while self.log.len() > mark {
+            match self.log.pop() {
+                Some(StackOp::UndoPush) => {
+                    self.undo.pop();
+                }
+                Some(StackOp::UndoPop(e)) => self.undo.push(e),
+                Some(StackOp::UndoCut(tail)) => self.undo.extend(tail),
+                Some(StackOp::RedoPush) => {
+                    self.redo.pop();
+                }
+                Some(StackOp::RedoPop(e)) => self.redo.push(e),
+                Some(StackOp::RedoClear(old)) => self.redo = old,
+                None => break,
+            }
+        }
+    }
 }
 
 /// An in-progress gesture: the document before it started, so previews re-apply from scratch.
@@ -145,9 +249,14 @@ pub struct DocState {
     /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
     /// user was told (transient, never saved).
     pub(crate) disk_conflict: Option<library::Stamp>,
-    /// The last deep comparison of the document with its saved copy: the file's stamp and the
-    /// revision it was made at, and whether they differed (transient, never saved).
-    pub(crate) compared: Option<(library::Stamp, u64, bool)>,
+    /// The last deep comparison of the document with its saved copy: the file's stamp, the two
+    /// documents compared (by pointer: pan and zoom bump the revision, not the document) and
+    /// whether they differed (transient, never saved).
+    pub(crate) compared: Option<Compared>,
+    /// The last answer of [`Self::changed_since_checkpoint`] (transient, never saved).
+    checkpoint_memo: CheckpointMemo,
+    /// The document, page and selection [`Self::clean_selection`] last found clean.
+    cleaned: Option<(Weak<Document>, NodeId, Vec<NodeId>)>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
     /// The stamp each edited image file had when FigCraft last wrote it (not saved).
@@ -164,6 +273,23 @@ pub struct DocState {
     /// The user edited this file or opened it again themselves: it is not closed with the
     /// agent session that opened it.
     pub user_touched: bool,
+}
+
+/// A deep comparison of the document with the saved one: the file's stamp, both documents and
+/// whether they differed. The `Weak`s keep the addresses from being reused while remembered.
+pub(crate) type Compared = (library::Stamp, Weak<Document>, Weak<Document>, bool);
+
+/// The last answer of [`DocState::changed_since_checkpoint`]: the document, the checkpoint it was
+/// compared with, and whether they differed.
+#[derive(Debug, Default)]
+pub(crate) struct CheckpointMemo(std::sync::Mutex<Option<CheckpointAnswer>>);
+
+type CheckpointAnswer = (Weak<Document>, Weak<Document>, bool);
+
+impl Clone for CheckpointMemo {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().ok().and_then(|m| m.clone())))
+    }
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -236,6 +362,8 @@ impl DocState {
             refresh_failure: None,
             disk_conflict: None,
             compared: None,
+            checkpoint_memo: CheckpointMemo::default(),
+            cleaned: None,
             image_edits: Vec::new(),
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
@@ -403,8 +531,25 @@ impl DocState {
     /// The document changed since the last version was saved or restored (always, before one).
     pub fn changed_since_checkpoint(&self) -> bool {
         let doc = self.preview.as_ref().map_or(&self.doc, |p| &p.doc);
-        // Normalising after a command can copy a document without changing it: compare contents then.
-        self.checkpoint.as_ref().is_none_or(|c| !Arc::ptr_eq(doc, c) && **doc != **c)
+        let Some(c) = self.checkpoint.as_ref() else { return true };
+        if Arc::ptr_eq(doc, c) {
+            return false;
+        }
+        // Normalising after a command can copy a document without changing it: compare contents
+        // then, once per pair of documents.
+        let (wd, wc) = (Arc::downgrade(doc), Arc::downgrade(c));
+        if let Ok(m) = self.checkpoint_memo.0.lock()
+            && let Some((d, k, answer)) = m.as_ref()
+            && Weak::ptr_eq(d, &wd)
+            && Weak::ptr_eq(k, &wc)
+        {
+            return *answer;
+        }
+        let answer = **doc != **c;
+        if let Ok(mut m) = self.checkpoint_memo.0.lock() {
+            *m = Some((wd, wc, answer));
+        }
+        answer
     }
 
     /// Note that a version of the current document was just saved (or restored).
@@ -414,7 +559,10 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId, by: &str) {
-        self.history.undo.push(HistoryEntry {
+        // How many layers the step changed: the comparison only visits what the two documents
+        // don't share.
+        self.weigh_step(&before);
+        self.history.push_undo_entry(HistoryEntry {
             label: label.to_string(),
             doc: before,
             selection,
@@ -426,22 +574,70 @@ impl DocState {
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
         }
-        self.history.redo.clear();
+        self.history.clear_redo();
+        self.trim_undo_budget(UNDO_BUDGET, UNDO_KEEP);
+    }
+
+    /// Record how many layers the step that turned `before` into the current document changed.
+    pub(crate) fn weigh_step(&mut self, before: &Arc<Document>) {
+        let weight = self.doc.changed_ids(before, UNDO_BUDGET + 1).map_or(UNDO_BUDGET + 1, |v| v.len());
+        self.history.weights.insert(Arc::as_ptr(before).addr(), weight);
+    }
+
+    /// Drop the oldest undo steps while the layers they changed add up to more than `budget`,
+    /// keeping the newest `keep` steps. Off inside a group (its limit is lifted).
+    pub(crate) fn trim_undo_budget(&mut self, budget: usize, keep: usize) {
+        if self.history.limit == usize::MAX {
+            return;
+        }
+        let weight = |h: &History, e: &HistoryEntry| h.weights.get(&Arc::as_ptr(&e.doc).addr()).copied().unwrap_or(0);
+        let mut total: usize = self.history.undo.iter().map(|e| weight(&self.history, e)).sum();
+        let mut drop = 0;
+        while total > budget && self.history.undo.len() - drop > keep {
+            let Some(e) = self.history.undo.get(drop) else { break };
+            total = total.saturating_sub(weight(&self.history, e));
+            drop += 1;
+        }
+        if drop > 0 {
+            self.history.undo.drain(..drop);
+        }
+        // Weights of steps that are gone (the current document's stays: a redo puts it back).
+        if self.history.weights.len() > self.history.undo.len() + self.history.redo.len() + 16 {
+            // Steps a running group popped or cut come back if it fails: they count as live.
+            let logged = self.history.log.iter().flat_map(|op| match op {
+                StackOp::UndoPop(e) | StackOp::RedoPop(e) => std::slice::from_ref(e),
+                StackOp::UndoCut(v) | StackOp::RedoClear(v) => v.as_slice(),
+                StackOp::UndoPush | StackOp::RedoPush => &[],
+            });
+            let live: BTreeSet<usize> = self
+                .history
+                .undo
+                .iter()
+                .chain(&self.history.redo)
+                .chain(logged)
+                .map(|e| Arc::as_ptr(&e.doc).addr())
+                .chain([Arc::as_ptr(&self.doc).addr()])
+                .collect();
+            self.history.weights.retain(|k, _| live.contains(k));
+        }
     }
 
     /// Whether the document's contents differ from the saved ones. The deep comparison runs once per
-    /// disk `stamp` and revision; the result to remember (when it ran) comes back with the answer.
-    pub(crate) fn differs_from_saved(&self, stamp: &library::Stamp) -> (bool, Option<(library::Stamp, u64, bool)>) {
-        if let Some((at, revision, differs)) = &self.compared
+    /// disk `stamp` and pair of documents (by pointer: a pan or zoom doesn't change them); the
+    /// result to remember (when it ran) comes back with the answer.
+    pub(crate) fn differs_from_saved(&self, stamp: &library::Stamp) -> (bool, Option<Compared>) {
+        let (doc, saved) = (Arc::downgrade(&self.doc), Arc::downgrade(&self.saved_doc));
+        if let Some((at, d, s, differs)) = &self.compared
             && at == stamp
-            && *revision == self.revision
+            && Weak::ptr_eq(d, &doc)
+            && Weak::ptr_eq(s, &saved)
         {
             return (*differs, None);
         }
         #[cfg(test)]
         DEEP_COMPARES.with(|c| c.set(c.get() + 1));
         let differs = self.doc != self.saved_doc;
-        (differs, Some((stamp.clone(), self.revision, differs)))
+        (differs, Some((stamp.clone(), doc, saved, differs)))
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -558,9 +754,15 @@ impl DocState {
     pub fn clean_selection(&mut self) {
         let doc = self.doc.clone();
         let page = self.page;
-        self.selection.retain(|id| doc.contains(*id) && doc.page_of(*id) == Some(page) && *id != page);
-        let mut seen = BTreeSet::new();
-        self.selection.retain(|id| seen.insert(*id));
+        // The walk over the selection is skipped while the document, page and selection are what
+        // it last left clean; the checks below are cheap and depend on other state too.
+        let clean = self.cleaned.as_ref().is_some_and(|(d, p, sel)| Weak::ptr_eq(d, &Arc::downgrade(&doc)) && *p == page && *sel == self.selection);
+        if !clean {
+            self.selection.retain(|id| doc.contains(*id) && doc.page_of(*id) == Some(page) && *id != page);
+            let mut seen = BTreeSet::new();
+            self.selection.retain(|id| seen.insert(*id));
+            self.cleaned = Some((Arc::downgrade(&doc), page, self.selection.clone()));
+        }
         if let Some(te) = &self.text_edit
             && !doc.contains(te.id)
         {
@@ -578,5 +780,52 @@ impl DocState {
         if self.last_duplicate.as_ref().is_some_and(|d| !d.is_selection(&self.selection)) {
             self.last_duplicate = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each step adds a page, so it changes at least one layer.
+    fn with_steps(n: usize) -> DocState {
+        let mut ds = DocState::new(Document::new("t"), None);
+        for i in 0..n {
+            let before = ds.doc.clone();
+            ds.doc_mut().add_page(&format!("p{i}"));
+            let page = ds.page;
+            ds.push_undo("step", before, Vec::new(), page, "");
+        }
+        ds
+    }
+
+    #[test]
+    fn the_undo_budget_drops_the_oldest_steps_but_keeps_the_newest() {
+        let mut ds = with_steps(6);
+        assert_eq!(ds.history.undo.len(), 6);
+        ds.trim_undo_budget(3, 2);
+        assert!(ds.history.undo.len() < 6 && ds.history.undo.len() >= 2, "older steps went: {}", ds.history.undo.len());
+        ds.trim_undo_budget(0, 2);
+        assert_eq!(ds.history.undo.len(), 2, "the newest steps stay whatever they weigh");
+    }
+
+    #[test]
+    fn a_log_rewinds_the_stacks_exactly() {
+        let mut ds = with_steps(3);
+        let first = ds.history.undo.first().map(|e| e.label.clone());
+        let top = ds.history.pop_undo().unwrap();
+        ds.history.push_redo(top);
+        let (undo, redo) = (ds.history.undo.len(), ds.history.redo.len());
+        let mark = ds.history.begin_log();
+        ds.history.pop_undo();
+        ds.history.clear_redo();
+        let before = ds.doc.clone();
+        let page = ds.page;
+        ds.push_undo("new", before, Vec::new(), page, "");
+        ds.history.cut_undo(1);
+        ds.history.rewind(mark);
+        ds.history.end_log();
+        assert_eq!((ds.history.undo.len(), ds.history.redo.len()), (undo, redo));
+        assert_eq!(ds.history.undo.first().map(|e| e.label.clone()), first);
     }
 }

@@ -252,7 +252,7 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().ok_or_else(|| bad(cmd, "color: one of the device's colour names"))?.trim().to_string()),
     };
     let NodeKind::Page { prototype, .. } = &s.doc()?.get(page)?.kind else { return Err(bad(cmd, "not a page")) };
-    let mut next = prototype.clone();
+    let mut next = (**prototype).clone();
     if let Some(c) = bg {
         next.background = c;
     }
@@ -285,10 +285,10 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
         None => {}
     }
     let answer = settings_json(&next);
-    if next != *prototype
+    if next != **prototype
         && let NodeKind::Page { prototype, .. } = &mut s.doc_mut()?.get_mut(page)?.kind
     {
-        *prototype = next;
+        **prototype = next;
     }
     Ok(answer)
 }

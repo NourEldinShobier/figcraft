@@ -137,7 +137,7 @@ struct Section {
 
 /// What the panel lists; rebuilt only when the document, the search or a library changes.
 struct Listing {
-    key: (u64, String, u64),
+    key: (String, u64),
     local: Vec<Folder>,
     local_styles: Vec<StyleRow>,
     libraries: Vec<Section>,
@@ -267,7 +267,29 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
+/// The most changed layers an edit may hold for the listing to be checked, not rebuilt.
+const LISTING_CHECK_LIMIT: usize = 4096;
+
+/// Whether the listing built from `old` is still right for `new`, a later version of the same
+/// document: styles, variables and libraries are equal and no component, component set, or the
+/// name, kind or parent of any layer (they make the folders) changed.
+fn listing_holds(old: &Document, new: &Document) -> bool {
+    if old.styles != new.styles || old.variables != new.variables || !(Arc::ptr_eq(&old.libraries, &new.libraries) || old.libraries == new.libraries)
+    {
+        return false;
+    }
+    let asset = |n: &figcraft_doc::Node| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. });
+    let Some(changed) = new.changed_ids(old, LISTING_CHECK_LIMIT) else { return false };
+    changed.into_iter().all(|id| match (old.node(id), new.node(id)) {
+        (Some(a), Some(b)) => {
+            !asset(a) && !asset(b) && a.name == b.name && a.parent == b.parent && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+        }
+        (Some(n), None) | (None, Some(n)) => !asset(n),
+        (None, None) => true,
+    })
+}
+
+fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (String, u64)) -> Listing {
     let local = library::local_components(doc)
         .into_iter()
         .filter_map(|id| {
@@ -614,7 +636,7 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
 
 /// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
 /// library changed on disk shows; the app's tick reads it), switch to the libraries view when
-/// asked, otherwise cache a listing keyed by revision, query and library state, render local and
+/// asked, otherwise cache a listing keyed by document, query and library state, render local and
 /// enabled-library assets with reused thumbnails, and dispatch place, style, hide, toggle
 /// and drag actions.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
@@ -628,15 +650,23 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let w = ui.available_width();
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
-    let revision = ds.revision;
     let q = search_row(app, ui, w);
-    let key = (revision, q.clone(), libraries_key(app, &doc));
+    let key = (q.clone(), libraries_key(app, &doc));
     let listing_id = Id::unique("asset_listing");
-    let listing = match ui.data(|d| d.get_temp::<Arc<Listing>>(listing_id)) {
-        Some(l) if l.key == key => l,
+    // Keyed by the document, not its revision: panning and selecting bump the revision of an
+    // unchanged document. After an edit the listing is kept when nothing it shows changed.
+    // The version is held weakly: a closed file is not kept alive, and one that is gone is rebuilt.
+    let same = |old: &std::sync::Weak<Document>| std::ptr::eq(old.as_ptr(), Arc::as_ptr(&doc));
+    let listing = match ui.data(|d| d.get_temp::<(std::sync::Weak<Document>, Arc<Listing>)>(listing_id)) {
+        Some((old, l)) if l.key == key && (same(&old) || old.upgrade().is_some_and(|o| listing_holds(&o, &doc))) => {
+            if !same(&old) {
+                ui.data_mut(|d| d.insert_temp(listing_id, (Arc::downgrade(&doc), l.clone())));
+            }
+            l
+        }
         _ => {
             let l = Arc::new(build_listing(app, &doc, &q, key));
-            ui.data_mut(|d| d.insert_temp(listing_id, l.clone()));
+            ui.data_mut(|d| d.insert_temp(listing_id, (Arc::downgrade(&doc), l.clone())));
             l
         }
     };
@@ -1340,6 +1370,11 @@ fn added(app: &mut FigApp, r: &Value) {
     app.toast(trf("Added the library \"{name}\"", &[("name", &r["name"].as_str().unwrap_or_default())]));
 }
 
+/// A file closed: the thumbnails keep the documents they were drawn from, so they go.
+pub(crate) fn forget(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Thumbs>(Id::unique("asset_thumbs")));
+}
+
 /// Tests: the components whose thumbnails are cached (for this file's assets).
 #[cfg(test)]
 pub(crate) fn cached_thumbnails(ctx: &egui::Context) -> Vec<NodeId> {
@@ -1347,4 +1382,32 @@ pub(crate) fn cached_thumbnails(ctx: &egui::Context) -> Vec<NodeId> {
     let mut out: Vec<NodeId> = thumbs.map.keys().filter(|(s, _)| *s == Source::Local).map(|(_, id)| *id).collect();
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figcraft_engine::Session;
+
+    fn doc_of(s: &Session) -> Document {
+        s.ds().unwrap().doc.as_ref().clone()
+    }
+
+    #[test]
+    fn the_listing_survives_edits_to_other_layers_and_not_to_components() {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Box"})).unwrap();
+        let c = s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10, "name": "Card"})).unwrap();
+        s.execute("component.create", &json!({"ids": [c["id"]]})).unwrap();
+        let base = doc_of(&s);
+        assert!(listing_holds(&base, &base.clone()), "the same document needs no rebuild");
+        s.execute("object.rename", &json!({"ids": [r["id"]], "name": "Box 2"})).unwrap();
+        assert!(!listing_holds(&base, &doc_of(&s)), "a renamed layer can be a folder of a component");
+        let before = doc_of(&s);
+        s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 10, "height": 10, "name": "Other"})).unwrap();
+        assert!(listing_holds(&before, &doc_of(&s)), "a new plain layer changes nothing listed");
+        let comp = library::local_components(&before)[0];
+        s.execute("object.rename", &json!({"ids": [comp], "name": "Card 2"})).unwrap();
+        assert!(!listing_holds(&before, &doc_of(&s)), "an edit to a component rebuilds");
+    }
 }
